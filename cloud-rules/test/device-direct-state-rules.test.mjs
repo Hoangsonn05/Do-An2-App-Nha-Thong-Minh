@@ -103,12 +103,13 @@ async function waitForExclusiveEmulatorAccess() {
     let matches = false;
 
     await testEnv.withSecurityRulesDisabled(async (ctx) => {
-      const otherSnap = await ctx.database().ref(OTHER_PROBE_PATH).once('value');
+      const db = ctx.database();
+      const otherSnap = await db.ref(OTHER_PROBE_PATH).once('value');
       if (otherSnap.exists()) {
         otherPresent = true;
         return;
       }
-      const ownRef = ctx.database().ref(OWN_PROBE_PATH);
+      const ownRef = db.ref(OWN_PROBE_PATH);
       const ownSnap = await ownRef.once('value');
       if (ownSnap.val() === probeId) {
         matches = true;
