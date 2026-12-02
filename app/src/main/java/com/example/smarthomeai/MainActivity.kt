@@ -87,9 +87,13 @@ fun AppRoot(vm: SmartHomeViewModel = viewModel(), pendingAlert: String? = null,
         }
         composable("home") {
             val cloudEffective = cloudSnapshot?.effectiveState
-            val cloudProtecting = !state.esp32Online &&
-                (cloudEffective?.monitoring == true || cloudEffective?.mode == com.example.smarthomeai.data.HomeMode.AWAY)
-            val isProtecting = state.security?.protecting == true || cloudProtecting
+            val isProtecting = if (state.esp32Online) {
+                state.security?.protecting == true
+            } else {
+                cloudEffective?.let {
+                    it.monitoring == true || it.mode == com.example.smarthomeai.data.HomeMode.AWAY
+                } ?: (state.security?.protecting == true)
+            }
             HomeScreen(state, {type,on ->
                 if(type == com.example.smarthomeai.data.DeviceType.DOOR && on) owner("DOOR") else vm.setDevice(type,on)
             }, { mode -> if(isProtecting) owner(mode.name) else vm.setMode(mode) }, vm::refresh, ::go,vm::setClothesline,vm::setRainRetraction,

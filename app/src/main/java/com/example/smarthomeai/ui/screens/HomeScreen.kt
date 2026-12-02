@@ -260,6 +260,10 @@ private fun projectCloudDisplayState(
     val baseHw = state.hardware
     val projectedHw = if (canRemoteControl) {
         (baseHw ?: HardwareStatus(profile = "cloud-direct")).copy(
+            obstacle = null,
+            distanceCm = null,
+            alarmOutput = null,
+            alarmSource = null,
             raining = null,
             hasClothesline = true,
             clothesRetracted = null,
@@ -298,7 +302,19 @@ private fun SmartHomeState.manualControlsReady(canControl: Boolean = esp32Online
 fun DoorControlCard(
     state: SmartHomeState,
     onSetDevice: (DeviceType, Boolean) -> Unit,
-    canControl: Boolean = state.esp32Online,
+    onCamera: () -> Unit
+) = DoorControlCard(
+    state = state,
+    onSetDevice = onSetDevice,
+    canControl = state.esp32Online,
+    onCamera = onCamera
+)
+
+@Composable
+fun DoorControlCard(
+    state: SmartHomeState,
+    onSetDevice: (DeviceType, Boolean) -> Unit,
+    canControl: Boolean,
     onCamera: () -> Unit
 ) {
     val hardware=state.hardware
@@ -356,7 +372,7 @@ fun AlarmControlCard(
     canControl: Boolean = state.esp32Online
 ) {
     val hasBuzzer=state.hardware?.hasBuzzer!=false
-    val near=state.proximityAlert
+    val near = state.esp32Online && state.proximityAlert
     val active = if (state.esp32Online) state.alarmActive else state.alarm
     WhiteCard(Modifier.fillMaxWidth()) {
         Row(verticalAlignment=Alignment.CenterVertically) {
@@ -364,10 +380,16 @@ fun AlarmControlCard(
                 if(canControl && active) OrangeWarn else TextGray,if(canControl && active) YellowSoft else OffGray)
             Column(Modifier.weight(1f).padding(start=12.dp)) {
                 Text(state.deviceLabel(DeviceType.ALARM),style=MaterialTheme.typography.titleMedium)
-                Text(when {!canControl -> "Chờ kết nối để cập nhật";near && active -> "Cảnh báo: vật trong vùng 2–10 cm";
-                    state.alarm && state.security?.needsAttention==true -> "Đang báo động bảo vệ";state.alarm -> "Còi đang kêu";
-                    state.security?.needsAttention==true -> if(state.security.phase==SecurityPhase.ENTRY_DELAY) "Đang chờ xác nhận chủ nhà" else if(state.hardware?.alarmSettings?.enabledFor(state.mode)==false) "Đã tắt báo động tự động · sự cố chờ xác nhận" else if(state.hardware?.alarmSettings==null) "Còi đã tự dừng · sự cố chờ xác nhận" else "Còi đã dừng · sự cố chờ xác nhận";
-                    state.hardware?.usesDoorRules==true && state.hardware.distanceCm==null -> "Chưa có dữ liệu khoảng cách";else -> "Không có cảnh báo"},
+                Text(when {
+                    !canControl -> "Chờ kết nối để cập nhật"
+                    !state.esp32Online -> if (state.alarm) "Còi đang kêu (Cloud)" else "Không có cảnh báo (Cloud)"
+                    near && active -> "Cảnh báo: vật trong vùng 2–10 cm"
+                    state.alarm && state.security?.needsAttention==true -> "Đang báo động bảo vệ"
+                    state.alarm -> "Còi đang kêu"
+                    state.security?.needsAttention==true -> if(state.security.phase==SecurityPhase.ENTRY_DELAY) "Đang chờ xác nhận chủ nhà" else if(state.hardware?.alarmSettings?.enabledFor(state.mode)==false) "Đã tắt báo động tự động · sự cố chờ xác nhận" else if(state.hardware?.alarmSettings==null) "Còi đã tự dừng · sự cố chờ xác nhận" else "Còi đã dừng · sự cố chờ xác nhận"
+                    state.hardware?.usesDoorRules==true && state.hardware.distanceCm==null -> "Chưa có dữ liệu khoảng cách"
+                    else -> "Không có cảnh báo"
+                },
                     style=MaterialTheme.typography.bodySmall,color=if(canControl && active) OrangeWarn else TextGray)
             }
         }

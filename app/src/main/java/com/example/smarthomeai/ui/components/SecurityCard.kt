@@ -47,10 +47,14 @@ fun SafetyNotice(state: SmartHomeState, onAcknowledge: () -> Unit) {
 }
 
 @Composable
+fun SecurityCard(state: SmartHomeState, onMode: (HomeMode) -> Unit) =
+    SecurityCard(state = state, onMode = onMode, canControl = state.esp32Online)
+
+@Composable
 fun SecurityCard(
     state: SmartHomeState,
     onMode: (HomeMode) -> Unit,
-    canControl: Boolean = state.esp32Online
+    canControl: Boolean
 ) {
     val security = state.security
     val cloudOnlyControl = !state.esp32Online && canControl
