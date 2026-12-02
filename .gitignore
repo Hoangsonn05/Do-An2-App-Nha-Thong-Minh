@@ -17,6 +17,7 @@
 # Local machine configuration and credentials
 local.properties
 **/wifi_config.h
+**/firebase_config.h
 app/google-services*.json
 *.jks
 *.keystore

@@ -1,7 +1,7 @@
 /*
  * SMART HOME ESP32 - TOAN BO CHUONG TRINH TRONG MOT FILE
  * Arduino IDE: ESP32 Dev Module.
- * Thu vien: DHT sensor library, Adafruit Unified Sensor, ESP32Servo.
+ * Thu vien: DHT sensor library, Adafruit Unified Sensor, ESP32Servo, ArduinoJson (v7.x).
  *
  * Bo sung:
  * - HOME: dieu khien binh thuong, PIR bat coi 3 giay.
@@ -31,6 +31,25 @@
 #else
 const char* WIFI_SSID = "";
 const char* WIFI_PASS = "";
+#endif
+
+// Dat 0 de tat hoan toan Cloud task ngay ca khi da co firebase_config.h.
+#define ENABLE_FIREBASE_CLOUD 1
+
+// Copy firebase_config.example.h thanh firebase_config.h de bat Cloud Core 0.
+#if ENABLE_FIREBASE_CLOUD && __has_include("firebase_config.h")
+#include "firebase_config.h"
+#else
+const char* FIREBASE_API_KEY      = "";
+const char* FIREBASE_DB_URL       = "";
+const char* FIREBASE_DEVICE_EMAIL = "";
+const char* FIREBASE_DEVICE_PASS  = "";
+const char* FIREBASE_HOME_ID      = "";
+const char* FIREBASE_DEVICE_ID    = "";
+#endif
+
+#if ENABLE_FIREBASE_CLOUD
+#include "firebase_cloud.h"
 #endif
 
 // De trong de ket noi bang IP trong cung LAN.
@@ -1087,6 +1106,129 @@ void handleEvents() {
 }
 
 
+#if ENABLE_FIREBASE_CLOUD
+CloudStateSnapshot buildCloudStateSnapshot() {
+  CloudStateSnapshot snap{};
+  const uint32_t now = millis();
+  const bool dhtValid =
+      !isnan(temperature) &&
+      !isnan(humidity) &&
+      (now - lastGoodDht < 10000);
+
+  snap.light = home.light;
+  snap.door = home.door;
+  snap.alarm = home.alarm;
+  snap.motion = (digitalRead(PIR_PIN) == HIGH);
+  snap.monitoring = home.protecting();
+  strlcpy(snap.mode, home.modeName(), sizeof(snap.mode));
+
+  snap.hasDht = dhtValid;
+  snap.temp = dhtValid ? (int)round(temperature) : 0;
+  snap.hum = dhtValid ? (int)round(humidity) : 0;
+
+  snap.hasSmokePpm = (smokePpm >= 0);
+  snap.smokePpm = snap.hasSmokePpm ? smokePpm : 0;
+  snap.smokeAlert = smoke.alert;
+  snap.window = windowOpen;
+  snap.fan = fanOn;
+  snap.epochMs = clockReady() ? (int64_t)time(nullptr) * 1000LL : 0;
+  return snap;
+}
+
+const char* executeCloudCommand(const CloudCommand& cmd) {
+  if (strcmp(cmd.type, "light.set") == 0) {
+    if (!cmd.hasOn) return "failed";
+    return home.manual("light", cmd.on, millis()) ? "ok" : "rejected";
+  }
+
+  if (strcmp(cmd.type, "door.set") == 0) {
+    if (!cmd.hasOn) return "failed";
+    if (!cmd.on) {
+      readExtraSensors(true);
+      // Khong goi blockedClose() vi ham do goi server.send(423, ...).
+      if (unsafeDoorZone()) {
+        recordEvent("servo_blocked");
+        return "rejected";
+      }
+    }
+    return home.manual("door", cmd.on, millis()) ? "ok" : "rejected";
+  }
+
+  if (strcmp(cmd.type, "alarm.set") == 0) {
+    if (!cmd.hasOn) return "failed";
+    return home.manual("alarm", cmd.on, millis()) ? "ok" : "rejected";
+  }
+
+  if (strcmp(cmd.type, "mode.set") == 0) {
+    if (cmd.mode[0] == '\0') return "failed";
+    if (strcmp(cmd.mode, "HOME") != 0 && strcmp(cmd.mode, "AWAY") != 0) {
+      return "rejected";
+    }
+    readExtraSensors(true);
+    home.setMode(
+        strcmp(cmd.mode, "AWAY") == 0 ? HomeController::AWAY : HomeController::HOME,
+        unsafeDoorZone());
+    settings.putUChar("mode3", home.mode);
+    return "ok";
+  }
+
+  if (strcmp(cmd.type, "clothes.set") == 0) {
+    if (!cmd.hasOn) return "failed";
+    readExtraSensors(true);
+    const bool raining =
+        rainInput.value ||
+        digitalRead(RAIN_PIN) == (RAIN_ACTIVE_LOW ? LOW : HIGH);
+    if (!clothesline.setRetracted(cmd.on, raining)) {
+      return "rejected";
+    }
+    recordEvent(
+        clothesline.retracted ? "clothes_retracted" : "clothes_extended");
+    return "ok";
+  }
+
+  if (strcmp(cmd.type, "window.set") == 0) {
+    if (!cmd.hasOn) return "failed";
+    if (!cmd.on && smoke.alert && smoke.autoEnabled) return "rejected";
+    if (home.mode == HomeController::AWAY && !smoke.alert) return "rejected";
+    setWindowOpen(cmd.on);
+    return "ok";
+  }
+
+  if (strcmp(cmd.type, "fan.set") == 0) {
+    if (!cmd.hasOn) return "failed";
+    if (!cmd.on && smoke.alert && smoke.autoEnabled) return "rejected";
+    if (home.mode == HomeController::AWAY && !smoke.alert) return "rejected";
+    setFanOn(cmd.on);
+    return "ok";
+  }
+
+  return "failed";
+}
+
+bool processCloudCommands() {
+  if (cloudCmdQueue == nullptr || cloudAckQueue == nullptr) return false;
+
+  bool anyApplied = false;
+  CloudCommand cmd{};
+  while (xQueueReceive(cloudCmdQueue, &cmd, 0) == pdTRUE) {
+    const char* res = executeCloudCommand(cmd);
+    if (strcmp(res, "ok") == 0) {
+      outputs();
+      ventOutputs();
+      anyApplied = true;
+    }
+
+    CloudAck ack{};
+    strlcpy(ack.cmdId, cmd.cmdId, sizeof(ack.cmdId));
+    strlcpy(ack.result, res, sizeof(ack.result));
+    ack.epochMs = clockReady() ? (int64_t)time(nullptr) * 1000LL : 0;
+    xQueueSend(cloudAckQueue, &ack, 0);
+  }
+  return anyApplied;
+}
+#endif
+
+
 void setup() {
   // Quat TAT ngay dau setup().
   pinMode(FAN_PIN, OUTPUT);
@@ -1490,6 +1632,11 @@ void setup() {
   Serial.println(
       "PIR settling for 60s. Default: IP-only LAN, no device key."
   );
+
+#if ENABLE_FIREBASE_CLOUD
+  cloudUpdateSnapshot(buildCloudStateSnapshot(), true);
+  startFirebaseCloudTask();
+#endif
 }
 
 
@@ -1565,6 +1712,13 @@ void loop() {
 
   outputs();
   ventOutputs();
+
+#if ENABLE_FIREBASE_CLOUD
+  if (firebaseCloudRunning()) {
+    const bool cloudCmdApplied = processCloudCommands();
+    cloudUpdateSnapshot(buildCloudStateSnapshot(), cloudCmdApplied);
+  }
+#endif
 
   delay(5);
 }
