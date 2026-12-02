@@ -8,6 +8,7 @@ import android.os.Looper
 import android.os.SystemClock
 import androidx.camera.core.ImageAnalysis
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.face.Face
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetectorOptions
 import org.tensorflow.lite.Interpreter
@@ -48,43 +49,105 @@ class FaceEngine(context: Context) {
         }
     }.getOrNull()
     val modelReady get() = interpreter != null
-    fun analyzer(onResult: (FaceResult?) -> Unit) = ImageAnalysis.Analyzer { proxy ->
-        val now = SystemClock.elapsedRealtime()
-        if(closed || now - lastRun < 300 || !busy.compareAndSet(false,true)) proxy.close()
-        else {
-            lastRun = now
-            val bitmap = try {
-                val bitmap = proxy.toBitmap()
-                val area = proxy.cropRect
-                val b = Bitmap.createBitmap(bitmap, area.left, area.top, area.width(), area.height())
-                if(proxy.imageInfo.rotationDegrees == 0) b else Bitmap.createBitmap(b,0,0,b.width,b.height,
-                    Matrix().apply { postRotate(proxy.imageInfo.rotationDegrees.toFloat()) }, true)
-            } catch (_: Exception) { null } finally { proxy.close() }
-            if(bitmap == null) busy.set(false)
-            else detector.process(InputImage.fromBitmap(bitmap,0))
-                .addOnSuccessListener(safeWorker) { faces ->
-                    try {
-                        if(!closed) {
-                            val face = faces.singleOrNull()
-                            val result = face?.let {
-                                val r = it.boundingBox
-                                val left = r.left.coerceIn(0,bitmap.width-1)
-                                val top = r.top.coerceIn(0,bitmap.height-1)
-                                val width = r.right.coerceIn(left, bitmap.width) - left
-                                val height = r.bottom.coerceIn(top, bitmap.height) - top
-                                if(width < 60 || height < 60) null else {
-                                    val crop = Bitmap.createBitmap(bitmap,left,top,width,height)
-                                    FaceResult(NormBox(left.toFloat()/bitmap.width,top.toFloat()/bitmap.height,
-                                        (left+width).toFloat()/bitmap.width,(top+height).toFloat()/bitmap.height),
-                                        encodeFace(crop), Bitmap.createScaledBitmap(crop,240,240,true))
-                                }
-                            }
-                            main.post { if(!closed) onResult(result) }
+    fun analyzer(
+        isRotated180: () -> Boolean = { false },
+        onAutoFlip180: (() -> Unit)? = null,
+        onResult: (FaceResult?) -> Unit
+    ): ImageAnalysis.Analyzer {
+        val tracker = UpsideDownTracker()
+        return ImageAnalysis.Analyzer { proxy ->
+            val now = SystemClock.elapsedRealtime()
+            if (closed || now - lastRun < 300 || !busy.compareAndSet(false, true)) proxy.close()
+            else {
+                lastRun = now
+                val rotated180 = isRotated180()
+                val bitmap = try {
+                    val raw = proxy.toBitmap()
+                    val area = proxy.cropRect
+                    val b = Bitmap.createBitmap(raw, area.left, area.top, area.width(), area.height())
+                    val degrees = FaceOrientation.combineRotationDegrees(proxy.imageInfo.rotationDegrees, rotated180)
+                    rotateBitmap(b, degrees)
+                } catch (_: Exception) { null } finally { proxy.close() }
+                if (bitmap == null) busy.set(false)
+                else detector.process(InputImage.fromBitmap(bitmap, 0))
+                    .addOnSuccessListener(safeWorker) { faces ->
+                        if (closed) {
+                            busy.set(false)
+                            return@addOnSuccessListener
                         }
-                    } finally { busy.set(false) }
-                }
-                .addOnFailureListener(safeWorker) { busy.set(false); main.post { if(!closed) onResult(null) } }
+                        if (faces.isEmpty() && !rotated180 && onAutoFlip180 != null) {
+                            val startedFallback = try {
+                                val bitmap180 = rotateBitmap(bitmap, 180)
+                                detector.process(InputImage.fromBitmap(bitmap180, 0))
+                                    .addOnSuccessListener(safeWorker) { faces180 ->
+                                        try {
+                                            if (!closed) {
+                                                val result180 = extractFaceResult(bitmap180, faces180)
+                                                if (tracker.observe(uprightFound = false, invertedFound = result180 != null)) {
+                                                    main.post {
+                                                        if (!closed) {
+                                                            onAutoFlip180()
+                                                            onResult(result180)
+                                                        }
+                                                    }
+                                                } else {
+                                                    main.post { if (!closed) onResult(null) }
+                                                }
+                                            }
+                                        } finally { busy.set(false) }
+                                    }
+                                    .addOnFailureListener(safeWorker) {
+                                        tracker.reset()
+                                        busy.set(false)
+                                        main.post { if (!closed) onResult(null) }
+                                    }
+                                true
+                            } catch (_: Exception) { false }
+                            if (!startedFallback) {
+                                busy.set(false)
+                                main.post { if (!closed) onResult(null) }
+                            }
+                            return@addOnSuccessListener
+                        }
+                        try {
+                            val result = extractFaceResult(bitmap, faces)
+                            tracker.observe(uprightFound = result != null, invertedFound = false)
+                            main.post { if (!closed) onResult(result) }
+                        } finally { busy.set(false) }
+                    }
+                    .addOnFailureListener(safeWorker) {
+                        tracker.reset()
+                        busy.set(false)
+                        main.post { if (!closed) onResult(null) }
+                    }
+            }
         }
+    }
+
+    private fun rotateBitmap(source: Bitmap, degrees: Int): Bitmap =
+        if (degrees == 0) source
+        else Bitmap.createBitmap(source, 0, 0, source.width, source.height,
+            Matrix().apply { postRotate(degrees.toFloat()) }, true)
+
+    private fun extractFaceResult(bitmap: Bitmap, faces: List<Face>): FaceResult? {
+        val face = faces.singleOrNull() ?: return null
+        val r = face.boundingBox
+        val left = r.left.coerceIn(0, bitmap.width - 1)
+        val top = r.top.coerceIn(0, bitmap.height - 1)
+        val width = r.right.coerceIn(left, bitmap.width) - left
+        val height = r.bottom.coerceIn(top, bitmap.height) - top
+        if (width < 60 || height < 60) return null
+        val crop = Bitmap.createBitmap(bitmap, left, top, width, height)
+        return FaceResult(
+            NormBox(
+                left.toFloat() / bitmap.width,
+                top.toFloat() / bitmap.height,
+                (left + width).toFloat() / bitmap.width,
+                (top + height).toFloat() / bitmap.height
+            ),
+            encodeFace(crop),
+            Bitmap.createScaledBitmap(crop, 240, 240, true)
+        )
     }
     fun encodeFace(crop: Bitmap): FloatArray? = runCatching {
         val net = interpreter ?: return null

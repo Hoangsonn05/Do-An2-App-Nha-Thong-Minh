@@ -43,3 +43,26 @@ class FaceAccessSession(private val lifetimeMs: Long = 1_500) {
         return true
     }
 }
+
+/** Pure helpers for camera frame rotation and consecutive upside-down detection. */
+object FaceOrientation {
+    fun combineRotationDegrees(baseDegrees: Int, rotate180: Boolean): Int =
+        ((baseDegrees + if (rotate180) 180 else 0) % 360 + 360) % 360
+}
+
+class UpsideDownTracker(private val required: Int = 2) {
+    private var streak = 0
+    fun observe(uprightFound: Boolean, invertedFound: Boolean): Boolean {
+        if (uprightFound || !invertedFound) {
+            streak = 0
+            return false
+        }
+        streak++
+        if (streak >= required) {
+            streak = 0
+            return true
+        }
+        return false
+    }
+    fun reset() { streak = 0 }
+}

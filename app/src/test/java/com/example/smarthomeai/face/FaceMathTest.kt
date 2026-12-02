@@ -27,4 +27,19 @@ class FaceMathTest {
         val session=FaceAccessSession();session.observe("An",100);assertTrue(session.consume("An",200));assertFalse(session.consume("An",201))
         session.observe("An",300);assertTrue(session.consume("An",301))
     }
+    @Test fun combineRotationAdds180Mod360() {
+        assertEquals(270, FaceOrientation.combineRotationDegrees(270, false))
+        assertEquals(90, FaceOrientation.combineRotationDegrees(270, true))
+        assertEquals(180, FaceOrientation.combineRotationDegrees(0, true))
+        assertEquals(0, FaceOrientation.combineRotationDegrees(180, true))
+    }
+    @Test fun upsideDownTrackerRequiresConsecutiveInvertedFrames() {
+        val tracker = UpsideDownTracker(required = 2)
+        assertFalse(tracker.observe(uprightFound = false, invertedFound = true))
+        assertTrue(tracker.observe(uprightFound = false, invertedFound = true))
+        assertFalse(tracker.observe(uprightFound = false, invertedFound = true))
+        assertFalse(tracker.observe(uprightFound = true, invertedFound = true))
+        assertFalse(tracker.observe(uprightFound = false, invertedFound = true))
+        assertTrue(tracker.observe(uprightFound = false, invertedFound = true))
+    }
 }

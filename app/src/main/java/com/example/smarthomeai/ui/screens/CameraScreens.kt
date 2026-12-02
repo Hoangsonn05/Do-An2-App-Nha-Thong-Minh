@@ -1,9 +1,13 @@
 package com.example.smarthomeai.ui.screens
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.hardware.display.DisplayManager
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.net.Uri
 import android.provider.Settings
@@ -20,6 +24,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.RotateRight
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -40,13 +45,27 @@ import com.example.smarthomeai.ui.theme.*
 import kotlinx.coroutines.delay
 import java.util.concurrent.Executors
 
+private const val CAMERA_ORIENTATION_PREFS = "camera_orientation_prefs"
+private fun cameraFlipKey(front: Boolean) = if (front) "front_flip_180" else "back_flip_180"
+private fun cameraManualKey(front: Boolean) = if (front) "front_flip_manual" else "back_flip_manual"
+
 @Composable
 fun CameraPreviewBox(modifier: Modifier = Modifier, front: Boolean = true, engine: FaceEngine? = null,
                      onFace: ((FaceResult?) -> Unit)? = null) {
     val context = LocalContext.current
     val owner = LocalLifecycleOwner.current
     val callback by rememberUpdatedState(onFace)
-    val view = remember { PreviewView(context).apply { scaleType = PreviewView.ScaleType.FILL_CENTER; implementationMode = PreviewView.ImplementationMode.COMPATIBLE } }
+    val prefs = remember { context.getSharedPreferences(CAMERA_ORIENTATION_PREFS, Context.MODE_PRIVATE) }
+    var rotate180 by remember(front) { mutableStateOf(prefs.getBoolean(cameraFlipKey(front), false)) }
+    var manualOverride by remember(front) { mutableStateOf(prefs.getBoolean(cameraManualKey(front), false)) }
+    val currentRotate180 by rememberUpdatedState(rotate180)
+    val currentManualOverride by rememberUpdatedState(manualOverride)
+    val view = remember {
+        PreviewView(context).apply {
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        }
+    }
     var granted by remember { mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) }
     var error by remember { mutableStateOf<String?>(null) }
     DisposableEffect(owner) {
@@ -64,34 +83,97 @@ fun CameraPreviewBox(modifier: Modifier = Modifier, front: Boolean = true, engin
         var disposed = false
         var provider: ProcessCameraProvider? = null
         var useCases: Array<UseCase> = emptyArray()
+        var analysisUseCase: ImageAnalysis? = null
         val executor = Executors.newSingleThreadExecutor()
-        if(granted) {
+        val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        val displayListener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                val display = view.display
+                if (display != null && display.displayId == displayId) {
+                    analysisUseCase?.targetRotation = display.rotation
+                }
+            }
+        }
+        if (granted) {
+            displayManager?.registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
             val future = ProcessCameraProvider.getInstance(context)
             future.addListener({
-                if(!disposed) try {
-                    val p = future.get()
-                    provider = p
-                    val rotation = view.display?.rotation ?: Surface.ROTATION_0
-                    val preview = Preview.Builder().setTargetRotation(rotation).build().also { it.setSurfaceProvider(view.surfaceProvider) }
-                    val analysis = engine?.let { e ->
-                        ImageAnalysis.Builder().setTargetRotation(rotation).setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build().also {
-                            it.setAnalyzer(executor,e.analyzer { r -> if (!disposed) callback?.invoke(r) })
+                if (disposed) return@addListener
+                view.post {
+                    if (disposed) return@post
+                    try {
+                        val p = future.get()
+                        provider = p
+                        val rotation = view.display?.rotation ?: Surface.ROTATION_0
+                        // Leave targetRotation unset so PreviewView tracks display rotation automatically.
+                        val preview = Preview.Builder().build().also { it.setSurfaceProvider(view.surfaceProvider) }
+                        val analysis = engine?.let { e ->
+                            ImageAnalysis.Builder()
+                                .setTargetRotation(rotation)
+                                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                                .build()
+                                .also { ia ->
+                                    ia.setAnalyzer(
+                                        executor,
+                                        e.analyzer(
+                                            isRotated180 = { currentRotate180 },
+                                            onAutoFlip180 = {
+                                                if (!disposed && !currentManualOverride && !currentRotate180) {
+                                                    rotate180 = true
+                                                    prefs.edit().putBoolean(cameraFlipKey(front), true).apply()
+                                                }
+                                            },
+                                            onResult = { r -> if (!disposed) callback?.invoke(r) }
+                                        )
+                                    )
+                                }
                         }
+                        analysisUseCase = analysis
+                        useCases = if (analysis == null) arrayOf(preview) else arrayOf(preview, analysis)
+                        val selector = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
+                        val viewPort = view.viewPort ?: ViewPort.Builder(Rational(1, 1), rotation).build()
+                        val group = UseCaseGroup.Builder().setViewPort(viewPort)
+                        useCases.forEach { group.addUseCase(it) }
+                        p.bindToLifecycle(owner, selector, group.build())
+                        error = null
+                    } catch (_: Exception) {
+                        error = "Không mở được camera. Hãy kiểm tra quyền truy cập và thử lại."
                     }
-                    useCases = if(analysis == null) arrayOf(preview) else arrayOf(preview,analysis)
-                    val selector = if(front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
-                    val group = UseCaseGroup.Builder()
-                        .setViewPort(ViewPort.Builder(Rational(1, 1), rotation).build())
-                    useCases.forEach { group.addUseCase(it) }
-                    p.bindToLifecycle(owner, selector, group.build())
-                    error = null
-                } catch (_: Exception) { error = "Không mở được camera. Hãy kiểm tra quyền truy cập và thử lại." }
-            },ContextCompat.getMainExecutor(context))
+                }
+            }, ContextCompat.getMainExecutor(context))
         }
-        onDispose { disposed = true; callback?.invoke(null); provider?.unbind(*useCases); executor.shutdown() }
+        onDispose {
+            disposed = true
+            displayManager?.unregisterDisplayListener(displayListener)
+            callback?.invoke(null)
+            provider?.unbind(*useCases)
+            executor.shutdown()
+        }
     }
-    Box(modifier.background(Color(0xFF10272D)),contentAlignment = Alignment.Center) {
-        if(granted && error == null) AndroidView(factory = { view },modifier = Modifier.fillMaxSize())
+    Box(modifier.background(Color(0xFF10272D)), contentAlignment = Alignment.Center) {
+        if (granted && error == null) {
+            AndroidView(
+                factory = { view },
+                update = { it.rotation = if (rotate180) 180f else 0f },
+                modifier = Modifier.fillMaxSize()
+            )
+            FilledTonalIconButton(
+                onClick = {
+                    val next = !rotate180
+                    rotate180 = next
+                    manualOverride = true
+                    prefs.edit()
+                        .putBoolean(cameraFlipKey(front), next)
+                        .putBoolean(cameraManualKey(front), true)
+                        .apply()
+                },
+                modifier = Modifier.align(Alignment.TopStart).padding(12.dp)
+            ) {
+                Icon(Icons.AutoMirrored.Filled.RotateRight, "Xoay camera 180 độ")
+            }
+        }
         else Column(Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(Icons.Default.VideocamOff,null,tint = Color.White)
             Text(error ?: "Cần cho phép truy cập camera.", color = Color.White, modifier = Modifier.padding(vertical = 12.dp))
