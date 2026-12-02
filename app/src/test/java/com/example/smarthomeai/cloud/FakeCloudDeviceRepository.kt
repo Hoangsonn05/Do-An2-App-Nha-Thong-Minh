@@ -36,6 +36,7 @@ class FakeCloudDeviceRepository(
     private val gatewaySnapshots = linkedMapOf<Pair<String, String>, GatewayStateSnapshot?>()
     private val deviceSnapshots = linkedMapOf<Pair<String, String>, GatewayStateSnapshot?>()
     private val telemetrySnapshots = linkedMapOf<Pair<String, String>, CloudTelemetrySnapshot?>()
+    private val recentTelemetryLists = linkedMapOf<Pair<String, String>, List<CloudTelemetrySnapshot>>()
     private val eventRecordLists = linkedMapOf<Pair<String, String>, List<CloudEventRecord>>()
     private val commandsByDevice = linkedMapOf<Pair<String, String>, LinkedHashMap<String, Map<String, Any>>>()
     private val acksByCommand = linkedMapOf<Triple<String, String, String>, CloudCommandAck?>()
@@ -43,6 +44,7 @@ class FakeCloudDeviceRepository(
     private val gatewayStateUpdates = linkedMapOf<Pair<String, String>, MutableSharedFlow<CloudResult<GatewayStateSnapshot?>>>()
     private val deviceStateUpdates = linkedMapOf<Pair<String, String>, MutableSharedFlow<CloudResult<GatewayStateSnapshot?>>>()
     private val telemetryUpdates = linkedMapOf<Pair<String, String>, MutableSharedFlow<CloudResult<CloudTelemetrySnapshot?>>>()
+    private val recentTelemetryUpdates = linkedMapOf<Pair<String, String>, MutableSharedFlow<CloudResult<List<CloudTelemetrySnapshot>>>>()
     private val eventsUpdates = linkedMapOf<Pair<String, String>, MutableSharedFlow<CloudResult<List<CloudEventRecord>>>>()
     private val ackUpdates = linkedMapOf<Triple<String, String, String>, MutableSharedFlow<CloudResult<CloudCommandAck?>>>()
     private val uidChanges = MutableSharedFlow<String?>(extraBufferCapacity = 32)
@@ -54,6 +56,7 @@ class FakeCloudDeviceRepository(
     val observeGatewayStateCalls = AtomicInteger(0)
     val observeDeviceStateCalls = AtomicInteger(0)
     val observeLatestTelemetryCalls = AtomicInteger(0)
+    val observeRecentTelemetryCalls = AtomicInteger(0)
     val observeRecentEventsCalls = AtomicInteger(0)
     val publishGatewayCalls = AtomicInteger(0)
     val readConfigCalls = AtomicInteger(0)
@@ -165,6 +168,19 @@ class FakeCloudDeviceRepository(
         val key = homeId to deviceId
         telemetrySnapshots[key] = snapshot
         telemetryFlow(key).tryEmit(CloudResult.Ok(snapshot))
+        val list = if (snapshot == null) emptyList() else listOf(snapshot)
+        recentTelemetryLists[key] = list
+        recentTelemetryFlow(key).tryEmit(CloudResult.Ok(list))
+    }
+
+    fun seedRecentTelemetry(homeId: String, deviceId: String, records: List<CloudTelemetrySnapshot>) {
+        val key = homeId to deviceId
+        val sorted = RtdbDeviceRepository.sortRecentTelemetryAscending(records)
+        recentTelemetryLists[key] = sorted
+        recentTelemetryFlow(key).tryEmit(CloudResult.Ok(sorted))
+        val latest = sorted.lastOrNull()
+        telemetrySnapshots[key] = latest
+        telemetryFlow(key).tryEmit(CloudResult.Ok(latest))
     }
 
     fun seedRecentEvents(homeId: String, deviceId: String, events: List<CloudEventRecord>) {
@@ -191,9 +207,9 @@ class FakeCloudDeviceRepository(
         error: CloudError,
         message: String? = null
     ) {
-        telemetryFlow(homeId to deviceId).tryEmit(
-            CloudResult.Err(error, message ?: "Simulated error: $error")
-        )
+        val err = CloudResult.Err(error, message ?: "Simulated error: $error")
+        telemetryFlow(homeId to deviceId).tryEmit(err)
+        recentTelemetryFlow(homeId to deviceId).tryEmit(err)
     }
 
     fun emitEventsError(
@@ -216,6 +232,9 @@ class FakeCloudDeviceRepository(
     private fun telemetryFlow(key: Pair<String, String>): MutableSharedFlow<CloudResult<CloudTelemetrySnapshot?>> =
         telemetryUpdates.getOrPut(key) { MutableSharedFlow(extraBufferCapacity = 64) }
 
+    private fun recentTelemetryFlow(key: Pair<String, String>): MutableSharedFlow<CloudResult<List<CloudTelemetrySnapshot>>> =
+        recentTelemetryUpdates.getOrPut(key) { MutableSharedFlow(extraBufferCapacity = 64) }
+
     private fun eventsFlow(key: Pair<String, String>): MutableSharedFlow<CloudResult<List<CloudEventRecord>>> =
         eventsUpdates.getOrPut(key) { MutableSharedFlow(extraBufferCapacity = 64) }
 
@@ -227,21 +246,25 @@ class FakeCloudDeviceRepository(
 
     private fun refreshTelemetrySnapshot(homeId: String, deviceId: String) {
         val key = homeId to deviceId
-        val latest = telemetryByDevice[key]?.entries?.maxByOrNull { it.key } ?: return
-        @Suppress("UNCHECKED_CAST")
-        val values = latest.value["values"] as? Map<String, Any?>
-        val parsed = RtdbDeviceRepository.parseTelemetryValues(
-            recordId = latest.key,
-            rawTemp = values?.get("temp"),
-            rawHum = values?.get("hum"),
-            rawReceivedAt = resolveReceivedAt(latest.value["receivedAt"]),
-            rawDeviceTs = latest.value["deviceTs"],
-            rawSmokePpm = values?.get("smokePpm")
-        )
-        if (parsed != null) {
-            telemetrySnapshots[key] = parsed
-            telemetryFlow(key).tryEmit(CloudResult.Ok(parsed))
-        }
+        val parsedList = telemetryByDevice[key]?.entries?.mapNotNull { (recordId, payload) ->
+            @Suppress("UNCHECKED_CAST")
+            val values = payload["values"] as? Map<String, Any?>
+            RtdbDeviceRepository.parseTelemetryValues(
+                recordId = recordId,
+                rawTemp = values?.get("temp"),
+                rawHum = values?.get("hum"),
+                rawReceivedAt = resolveReceivedAt(payload["receivedAt"]),
+                rawDeviceTs = payload["deviceTs"],
+                rawSmokePpm = values?.get("smokePpm")
+            )
+        }.orEmpty()
+        if (parsedList.isEmpty()) return
+        val sorted = RtdbDeviceRepository.sortRecentTelemetryAscending(parsedList)
+        recentTelemetryLists[key] = sorted
+        recentTelemetryFlow(key).tryEmit(CloudResult.Ok(sorted))
+        val latest = sorted.last()
+        telemetrySnapshots[key] = latest
+        telemetryFlow(key).tryEmit(CloudResult.Ok(latest))
     }
 
     private fun refreshEventsSnapshot(homeId: String, deviceId: String) {
@@ -419,6 +442,26 @@ class FakeCloudDeviceRepository(
         updatesFlowProvider = { telemetryFlow(homeId to deviceId) },
         initialValueProvider = { telemetrySnapshots[homeId to deviceId] }
     )
+
+    override fun observeRecentTelemetry(
+        expectedUid: String,
+        homeId: String,
+        deviceId: String,
+        limit: Int
+    ): Flow<CloudResult<List<CloudTelemetrySnapshot>>> {
+        val boundedLimit = limit.coerceIn(1, 120)
+        return observeFakeStream(
+            expectedUid = expectedUid,
+            homeId = homeId,
+            deviceId = deviceId,
+            deniedPathProvider = { RtdbPaths.deviceTelemetryPath(homeId, deviceId) },
+            callCounter = observeRecentTelemetryCalls,
+            activeCounter = activeTelemetryListeners,
+            updatesFlowProvider = { recentTelemetryFlow(homeId to deviceId) },
+            initialValueProvider = { recentTelemetryLists[homeId to deviceId].orEmpty().takeLast(boundedLimit) },
+            transformOk = { it.takeLast(boundedLimit) }
+        )
+    }
 
     override fun observeRecentEvents(
         expectedUid: String,

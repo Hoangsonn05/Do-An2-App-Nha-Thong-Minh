@@ -747,6 +747,10 @@ void recordEvent(const char* kind) {
   journal.events[(event.seq - 1) % 64] = event;
 
   settings.putBytes("journal3", &journal, sizeof(journal));
+
+#if ENABLE_FIREBASE_CLOUD
+  cloudEnqueueEvent(event.seq, event.epoch, event.boot, event.incident, event.kind);
+#endif
 }
 
 
@@ -839,6 +843,10 @@ void recordVentEvent(const char* kind) {
 
   journal.events[(event.seq - 1) % 64] = event;
   settings.putBytes("journal3", &journal, sizeof(journal));
+
+#if ENABLE_FIREBASE_CLOUD
+  cloudEnqueueEvent(event.seq, event.epoch, event.boot, event.incident, event.kind);
+#endif
 }
 
 void ventOutputs() {
@@ -1131,6 +1139,12 @@ CloudStateSnapshot buildCloudStateSnapshot() {
   snap.smokeAlert = smoke.alert;
   snap.window = windowOpen;
   snap.fan = fanOn;
+  snap.clothesRetracted = clothesline.retracted;
+  snap.raining = rainInput.value;
+  snap.rainRetractEnabled = clothesline.autoRain;
+  snap.doorBlocked = home.door
+      ? unsafeDoorZone()
+      : (obstacleInput.value || ultrasonicObjectDetected(distanceCm));
   snap.epochMs = clockReady() ? (int64_t)time(nullptr) * 1000LL : 0;
   return snap;
 }
@@ -1634,8 +1648,17 @@ void setup() {
   );
 
 #if ENABLE_FIREBASE_CLOUD
+  cloudSetStreamId((uint32_t)(ESP.getEfuseMac() & 0xFFFFFFFFULL), journal.generation);
   cloudUpdateSnapshot(buildCloudStateSnapshot(), true);
-  startFirebaseCloudTask();
+  if (startFirebaseCloudTask()) {
+    const uint64_t oldest = journal.next > 64 ? journal.next - 64 : 1;
+    for (uint64_t seq = oldest; seq < journal.next; seq++) {
+      const Event& ev = journal.events[(seq - 1) % 64];
+      if (ev.seq == seq && ev.boot == journal.boot) {
+        cloudEnqueueEvent(ev.seq, ev.epoch, ev.boot, ev.incident, ev.kind);
+      }
+    }
+  }
 #endif
 }
 

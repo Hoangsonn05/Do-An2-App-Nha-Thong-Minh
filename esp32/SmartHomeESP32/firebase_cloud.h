@@ -9,6 +9,7 @@
 #include <freertos/task.h>
 #include <freertos/queue.h>
 #include <time.h>
+#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -75,7 +76,19 @@ struct CloudStateSnapshot {
   bool smokeAlert;
   bool window;
   bool fan;
+  bool clothesRetracted;
+  bool raining;
+  bool rainRetractEnabled;
+  bool doorBlocked;
   int64_t epochMs; // 0 neu !clockReady()
+};
+
+struct CloudEventItem {
+  uint64_t seq;
+  int64_t epochMs;
+  uint32_t boot;
+  uint32_t incident;
+  char kind[24];
 };
 
 struct CloudCommand {
@@ -101,6 +114,7 @@ volatile bool cloudForceStatePush = false;
 
 QueueHandle_t cloudCmdQueue = nullptr;
 QueueHandle_t cloudAckQueue = nullptr;
+QueueHandle_t cloudEventQueue = nullptr;
 TaskHandle_t firebaseCloudTaskHandle = nullptr;
 
 namespace firebase_cloud_detail {
@@ -109,8 +123,10 @@ constexpr uint32_t HTTP_TIMEOUT_MS = 5000;
 constexpr uint32_t CMD_POLL_INTERVAL_MS = 1500;
 constexpr uint32_t HEARTBEAT_INTERVAL_MS = 7000;
 constexpr uint32_t DIRTY_DEBOUNCE_MS = 1000;
+constexpr uint32_t TELEMETRY_INTERVAL_MS = 120000;
 constexpr uint32_t HEAP_LOG_INTERVAL_MS = 60000;
 constexpr size_t PROCESSED_RING_SIZE = 32;
+constexpr size_t MAX_EVENTS_PER_LOOP = 5;
 constexpr uint32_t BACKOFF_STEPS_MS[] = {2000, 5000, 15000, 30000};
 
 struct CloudAuthSession {
@@ -139,6 +155,7 @@ bool acksTruncated = false;
 
 CloudAuthSession authSession;
 String rtdbDeviceBaseUrl;
+char cloudStream16[17] = "";
 uint8_t backoffIndex = 0;
 uint32_t backoffUntilMs = 0;
 
@@ -184,6 +201,10 @@ bool snapshotsMeaningfullyDifferent(const CloudStateSnapshot& a, const CloudStat
   if (a.smokeAlert != b.smokeAlert) return true;
   if (a.window != b.window) return true;
   if (a.fan != b.fan) return true;
+  if (a.clothesRetracted != b.clothesRetracted) return true;
+  if (a.raining != b.raining) return true;
+  if (a.rainRetractEnabled != b.rainRetractEnabled) return true;
+  if (a.doorBlocked != b.doorBlocked) return true;
   return false;
 }
 
@@ -544,6 +565,10 @@ bool pushDeviceState(WiFiClientSecure& tlsClient, const CloudStateSnapshot& snap
   values["smokeAlert"] = snap.smokeAlert;
   values["window"] = snap.window;
   values["fan"] = snap.fan;
+  values["clothesRetracted"] = snap.clothesRetracted;
+  values["raining"] = snap.raining;
+  values["rainRetractEnabled"] = snap.rainRetractEnabled;
+  values["doorBlocked"] = snap.doorBlocked;
 
   String body;
   serializeJson(doc, body);
@@ -557,6 +582,145 @@ bool pushDeviceState(WiFiClientSecure& tlsClient, const CloudStateSnapshot& snap
 
   Serial.printf("[Cloud] State PUT failed, HTTP=%d\n", code);
   scheduleBackoff("state PUT");
+  return false;
+}
+
+void ensureCloudStreamId() {
+  if (cloudStream16[0] != '\0') return;
+  const uint32_t macLow32 = (uint32_t)(ESP.getEfuseMac() & 0xFFFFFFFFULL);
+  snprintf(cloudStream16, sizeof(cloudStream16), "%08lx%08lx", (unsigned long)macLow32, 0UL);
+}
+
+const char* classifyEventSeverity(const char* kind) {
+  if (kind == nullptr) return "info";
+  if (strcmp(kind, "smoke_detected") == 0 ||
+      strcmp(kind, "smoke_auto_vent") == 0 ||
+      strcmp(kind, "motion_alarm") == 0 ||
+      strcmp(kind, "proximity_alarm") == 0 ||
+      strcmp(kind, "alarm_started") == 0) {
+    return "critical";
+  }
+  if (strcmp(kind, "rain_started") == 0 ||
+      strcmp(kind, "servo_overdue") == 0 ||
+      strcmp(kind, "servo_blocked") == 0 ||
+      strcmp(kind, "exit_waiting") == 0 ||
+      strcmp(kind, "clothes_rain_retract") == 0 ||
+      strcmp(kind, "motion_waiting") == 0 ||
+      strcmp(kind, "motion_entry") == 0 ||
+      strcmp(kind, "alarm_silent") == 0 ||
+      strcmp(kind, "proximity_detected") == 0 ||
+      strcmp(kind, "motion_detected") == 0) {
+    return "warn";
+  }
+  return "info";
+}
+
+bool pushCloudEvent(WiFiClientSecure& tlsClient, const CloudEventItem& item) {
+  if (item.kind[0] == '\0' || item.seq > 9999999999ULL) return true;
+  ensureCloudStreamId();
+
+  char detailBuf[48];
+  snprintf(detailBuf, sizeof(detailBuf), "boot=%lu;incident=%lu",
+           (unsigned long)item.boot, (unsigned long)item.incident);
+
+  JsonDocument doc;
+  doc["type"] = item.kind;
+  doc["severity"] = classifyEventSeverity(item.kind);
+  doc["stream"] = cloudStream16;
+  doc["seq"] = (unsigned long long)item.seq;
+  doc["source"] = "device";
+  doc["reportedBy"] = authSession.uid;
+  JsonObject ts = doc["receivedAt"].to<JsonObject>();
+  ts[".sv"] = "timestamp";
+  if (item.epochMs > 0) {
+    doc["deviceTs"] = item.epochMs;
+  }
+  doc["detail"] = detailBuf;
+
+  String body;
+  serializeJson(doc, body);
+
+  String resp;
+  const String path = String("/events/d_") + cloudStream16 + "_" + String((unsigned long long)item.seq) + ".json";
+  const int code = rtdbRequest(tlsClient, "PUT", path, &body, resp);
+
+  if (code == 200) {
+    resetBackoff();
+    return true;
+  }
+
+  // events/$eventId la create-only (!data.exists()): 401/400 danh dau da xu ly de tranh retry vo han
+  if (code == 401 || code == 400) {
+    Serial.printf("[Cloud] Event %s rejected (HTTP=%d), dropping\n", path.c_str(), code);
+    return true;
+  }
+
+  Serial.printf("[Cloud] Event PUT failed, HTTP=%d\n", code);
+  scheduleBackoff("event PUT");
+  return false;
+}
+
+bool pushDeviceTelemetry(WiFiClientSecure& tlsClient,
+                         const CloudStateSnapshot& snap,
+                         char* lastRecordId,
+                         size_t lastRecordIdSize) {
+  if (!cloudClockReady()) return false;
+
+  const bool validTemp = snap.hasDht && snap.temp > -50 && snap.temp < 150;
+  const bool validHum = snap.hasDht && snap.hum >= 0 && snap.hum <= 100;
+  const bool validSmoke = snap.hasSmokePpm && snap.smokePpm >= 0 && snap.smokePpm <= 10000;
+  if (!validTemp && !validHum && !validSmoke) return false;
+
+  const time_t nowSec = time(nullptr);
+  struct tm utcTm{};
+  if (gmtime_r(&nowSec, &utcTm) == nullptr) return false;
+
+  char recordId[16];
+  snprintf(recordId, sizeof(recordId), "%04d%02d%02d%02d%02d_d",
+           utcTm.tm_year + 1900,
+           utcTm.tm_mon + 1,
+           utcTm.tm_mday,
+           utcTm.tm_hour,
+           utcTm.tm_min);
+
+  if (lastRecordId[0] != '\0' && strncmp(recordId, lastRecordId, lastRecordIdSize) == 0) {
+    return true;
+  }
+
+  JsonDocument doc;
+  doc["source"] = "device";
+  doc["reportedBy"] = authSession.uid;
+  JsonObject ts = doc["receivedAt"].to<JsonObject>();
+  ts[".sv"] = "timestamp";
+  doc["deviceTs"] = (int64_t)nowSec * 1000LL;
+
+  JsonObject values = doc["values"].to<JsonObject>();
+  if (validTemp) values["temp"] = snap.temp;
+  if (validHum) values["hum"] = snap.hum;
+  if (validSmoke) values["smokePpm"] = snap.smokePpm;
+
+  String body;
+  serializeJson(doc, body);
+
+  String resp;
+  const String path = String("/telemetry/") + recordId + ".json";
+  const int code = rtdbRequest(tlsClient, "PUT", path, &body, resp);
+
+  if (code == 200) {
+    strlcpy(lastRecordId, recordId, lastRecordIdSize);
+    resetBackoff();
+    return true;
+  }
+
+  // telemetry/$recordId la create-only: 401/400 danh dau da ghi trong phut nay de tranh retry vo han
+  if (code == 401 || code == 400) {
+    strlcpy(lastRecordId, recordId, lastRecordIdSize);
+    Serial.printf("[Cloud] Telemetry %s rejected (HTTP=%d), skipping minute\n", recordId, code);
+    return true;
+  }
+
+  Serial.printf("[Cloud] Telemetry PUT failed, HTTP=%d\n", code);
+  scheduleBackoff("telemetry PUT");
   return false;
 }
 
@@ -669,6 +833,12 @@ void restoreDirtyFlags(bool wasForce) {
   portEXIT_CRITICAL(&cloudStateMux);
 }
 
+void readSnapshotCopy(CloudStateSnapshot& out) {
+  portENTER_CRITICAL(&cloudStateMux);
+  out = cloudStateSnapshot;
+  portEXIT_CRITICAL(&cloudStateMux);
+}
+
 void firebaseCloudTask(void*) {
   WiFiClientSecure tlsClient;
   configureTlsClient(tlsClient);
@@ -677,7 +847,10 @@ void firebaseCloudTask(void*) {
   uint32_t lastStatePushMs = 0;
   uint32_t lastCmdPollMs = 0;
   uint32_t lastHeapLogMs = 0;
+  uint32_t lastTelemetryPushMs = 0;
   bool initialStatePushed = false;
+  bool initialTelemetryPushed = false;
+  char lastTelemetryRecordId[16] = "";
 
   for (;;) {
     if (WiFi.status() != WL_CONNECTED) {
@@ -752,6 +925,34 @@ void firebaseCloudTask(void*) {
       pollCommands(tlsClient);
     }
 
+    // 4. Day events/d_{stream}_{seq} (toi da MAX_EVENTS_PER_LOOP moi vong de khong tre poll commands)
+    if (!backoffActive() && cloudEventQueue != nullptr) {
+      CloudEventItem ev{};
+      size_t pushedEvents = 0;
+      while (pushedEvents < MAX_EVENTS_PER_LOOP &&
+             xQueueReceive(cloudEventQueue, &ev, 0) == pdTRUE) {
+        if (!pushCloudEvent(tlsClient, ev)) {
+          xQueueSendToFront(cloudEventQueue, &ev, 0);
+          break;
+        }
+        pushedEvents++;
+      }
+    }
+
+    // 5. Day telemetry/{yyyyMMddHHmm}_d dinh ky khi clockReady()
+    const uint32_t telNow = millis();
+    if (!backoffActive() &&
+        cloudClockReady() &&
+        (!initialTelemetryPushed || (uint32_t)(telNow - lastTelemetryPushMs) >= TELEMETRY_INTERVAL_MS)) {
+      CloudStateSnapshot telSnap{};
+      readSnapshotCopy(telSnap);
+      if ((telSnap.hasDht || telSnap.hasSmokePpm) &&
+          pushDeviceTelemetry(tlsClient, telSnap, lastTelemetryRecordId, sizeof(lastTelemetryRecordId))) {
+        lastTelemetryPushMs = millis();
+        initialTelemetryPushed = true;
+      }
+    }
+
     vTaskDelay(pdMS_TO_TICKS(100));
   }
 }
@@ -790,6 +991,34 @@ inline void cloudUpdateSnapshot(const CloudStateSnapshot& next, bool forcePush =
   portEXIT_CRITICAL(&cloudStateMux);
 }
 
+inline void cloudSetStreamId(uint32_t macLow32, uint32_t generation) {
+  snprintf(firebase_cloud_detail::cloudStream16,
+           sizeof(firebase_cloud_detail::cloudStream16),
+           "%08lx%08lx",
+           (unsigned long)macLow32,
+           (unsigned long)generation);
+}
+
+inline void cloudEnqueueEvent(uint64_t seq,
+                              int64_t epochMs,
+                              uint32_t boot,
+                              uint32_t incident,
+                              const char* kind) {
+  if (cloudEventQueue == nullptr || kind == nullptr || kind[0] == '\0') return;
+  CloudEventItem item{};
+  item.seq = seq;
+  item.epochMs = epochMs;
+  item.boot = boot;
+  item.incident = incident;
+  strlcpy(item.kind, kind, sizeof(item.kind));
+  if (xQueueSend(cloudEventQueue, &item, 0) != pdTRUE) {
+    CloudEventItem dropped{};
+    if (xQueueReceive(cloudEventQueue, &dropped, 0) == pdTRUE) {
+      xQueueSend(cloudEventQueue, &item, 0);
+    }
+  }
+}
+
 inline bool startFirebaseCloudTask() {
   if (!cloudConfigReady()) {
     Serial.println("[Cloud] Disabled (missing or placeholder firebase_config.h). Running LAN-only mode.");
@@ -799,7 +1028,8 @@ inline bool startFirebaseCloudTask() {
 
   cloudCmdQueue = xQueueCreate(8, sizeof(CloudCommand));
   cloudAckQueue = xQueueCreate(8, sizeof(CloudAck));
-  if (cloudCmdQueue == nullptr || cloudAckQueue == nullptr) {
+  cloudEventQueue = xQueueCreate(24, sizeof(CloudEventItem));
+  if (cloudCmdQueue == nullptr || cloudAckQueue == nullptr || cloudEventQueue == nullptr) {
     Serial.println("[Cloud] Failed to allocate FreeRTOS queues.");
     return false;
   }

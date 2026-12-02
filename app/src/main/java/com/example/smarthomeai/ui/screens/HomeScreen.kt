@@ -151,7 +151,11 @@ fun HomeScreen(state: SmartHomeState, onSetDevice: (DeviceType, Boolean) -> Unit
                     state.humidity?.let { "$it%" } ?: "—"
                 }
                 val rainText = if (cloudFallbackSnapshot != null) {
-                    "—"
+                    when (effectiveCloudState?.raining) {
+                        true -> "Đang mưa"
+                        false -> "Không mưa"
+                        null -> "—"
+                    }
                 } else {
                     when (state.hardware?.raining) {
                         true -> "Đang mưa"; false -> "Không mưa"; null -> "—"
@@ -258,15 +262,26 @@ private fun projectCloudDisplayState(
     canRemoteControl: Boolean
 ): SmartHomeState {
     val baseHw = state.hardware
-    val projectedHw = if (canRemoteControl) {
+    val hasExtendedCloudFields = effective.raining != null ||
+        effective.clothesRetracted != null ||
+        effective.rainRetractEnabled != null ||
+        effective.doorBlocked != null ||
+        effective.smokePpm != null ||
+        effective.smokeAlert != null ||
+        effective.window != null ||
+        effective.fan != null ||
+        effective.longSensors != null
+    val projectedHw = if (canRemoteControl || hasExtendedCloudFields) {
         (baseHw ?: HardwareStatus(profile = "cloud-direct")).copy(
-            obstacle = null,
+            obstacle = effective.doorBlocked,
             distanceCm = null,
+            securityProfile = null,
             alarmOutput = null,
             alarmSource = null,
-            raining = null,
+            raining = effective.raining,
             hasClothesline = true,
-            clothesRetracted = null,
+            clothesRetracted = effective.clothesRetracted,
+            rainRetractEnabled = effective.rainRetractEnabled ?: baseHw?.rainRetractEnabled,
             hasMq2 = baseHw?.hasMq2 == true || effective.smokePpm != null || effective.smokeAlert != null,
             smokePpm = effective.smokePpm ?: baseHw?.smokePpm,
             smokeAlert = effective.smokeAlert ?: baseHw?.smokeAlert,
@@ -338,7 +353,7 @@ fun DoorControlCard(
                     color = TextGray
                 )
             }
-            if(state.esp32Online && blocked) StatusPill("Có vật cản",OrangeWarn,YellowSoft)
+            if(canControl && blocked) StatusPill("Có vật cản",OrangeWarn,YellowSoft)
         }
         if (state.esp32Online && state.doorOpen && hardware?.usesDoorRules == true && state.mode == HomeMode.HOME) {
             Text("Tự đóng sau ${hardware.autoCloseSeconds} giây không có vật cản.",
@@ -347,12 +362,12 @@ fun DoorControlCard(
                 Text("Thiết bị báo: còn $remaining giây để tự đóng.", style = MaterialTheme.typography.bodySmall, color = TextGray)
             }
         }
-        if(state.esp32Online && state.doorOpen && blocked) Text(if(hardware?.distanceCm==null) "Đang giữ cửa mở. Kiểm tra cảm biến khoảng cách." else "Đang giữ cửa mở. Dọn vật cản để cửa tự đóng.",style=MaterialTheme.typography.bodySmall,color=OrangeWarn)
+        if(canControl && state.doorOpen && blocked) Text(if(!state.esp32Online) "Đang giữ cửa mở (Cloud). Dọn vật cản để đóng cửa." else if(hardware?.distanceCm==null) "Đang giữ cửa mở. Kiểm tra cảm biến khoảng cách." else "Đang giữ cửa mở. Dọn vật cản để cửa tự đóng.",style=MaterialTheme.typography.bodySmall,color=OrangeWarn)
         if(protecting) Text("Chọn Về nhà hoặc quét khuôn mặt để mở cửa.",style=MaterialTheme.typography.bodySmall,color=TextGray)
         Row(Modifier.fillMaxWidth().padding(top=10.dp),horizontalArrangement=Arrangement.spacedBy(10.dp)) {
             Button(onClick={onSetDevice(DeviceType.DOOR,true)},enabled=state.manualControlsReady(canControl) && !state.doorOpen,
                 modifier=Modifier.weight(1f).semantics {contentDescription=state.deviceLabel(DeviceType.DOOR)}) {Text("Mở cửa")}
-            OutlinedButton(onClick={onSetDevice(DeviceType.DOOR,false)},enabled=state.manualControlsReady(canControl) && state.doorOpen && (!state.esp32Online || !blocked),modifier=Modifier.weight(1f)) {Text("Đóng cửa")}
+            OutlinedButton(onClick={onSetDevice(DeviceType.DOOR,false)},enabled=state.manualControlsReady(canControl) && state.doorOpen && !blocked,modifier=Modifier.weight(1f)) {Text("Đóng cửa")}
         }
         TextButton(onClick=onCamera,modifier=Modifier.fillMaxWidth()) {
             Icon(Icons.Default.Face,null,modifier=Modifier.size(18.dp));Spacer(Modifier.width(8.dp));Text("Quét mặt để mở cửa")
@@ -427,7 +442,7 @@ fun ClotheslineCard(
                     !canControl -> "Mất kết nối · trạng thái lần cuối"
                     hardware?.clothesRetracted == true -> "Đã thu vào"
                     hardware?.clothesRetracted == false -> "Đang phơi ngoài"
-                    cloudOnlyControl -> "Điều khiển qua Cloud · trạng thái chi tiết giàn phơi sẽ bổ sung ở Bước 3"
+                    cloudOnlyControl -> "Điều khiển qua Cloud · chờ thiết bị cập nhật vị trí"
                     else -> "Chưa rõ vị trí servo"
                 },
                 style = MaterialTheme.typography.bodyMedium
@@ -435,7 +450,7 @@ fun ClotheslineCard(
             Text(when(hardware?.raining) {true -> "Cảm biến đang báo mưa";false -> "Cảm biến không báo mưa";null -> "Chưa có dữ liệu mưa"},style=MaterialTheme.typography.bodySmall,color=TextGray)
             val clothesEnabled = canControl && !state.clothesBusy && !state.modeBusy && !state.alarmSettingsBusy
             val lanOnlyEnabled = state.esp32Online && !state.clothesBusy && !state.modeBusy && !state.alarmSettingsBusy
-            val rainBlocked = state.esp32Online && hardware?.raining==true && hardware.rainRetractEnabled==true
+            val rainBlocked = canControl && hardware?.raining==true && hardware.rainRetractEnabled==true
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(10.dp)) {
                 Button(onClick={onClothesline(true)},enabled=clothesEnabled && hardware?.clothesRetracted!=true,modifier=Modifier.weight(1f)) {Text("Thu vào")}
                 OutlinedButton(onClick={onClothesline(false)},enabled=clothesEnabled && hardware?.clothesRetracted!=false && !rainBlocked,modifier=Modifier.weight(1f)) {Text("Phơi ra")}

@@ -29,6 +29,13 @@ interface CloudDeviceRepository {
         deviceId: String
     ): Flow<CloudResult<CloudTelemetrySnapshot?>>
 
+    fun observeRecentTelemetry(
+        expectedUid: String,
+        homeId: String,
+        deviceId: String,
+        limit: Int = 60
+    ): Flow<CloudResult<List<CloudTelemetrySnapshot>>>
+
     fun observeRecentEvents(
         expectedUid: String,
         homeId: String,

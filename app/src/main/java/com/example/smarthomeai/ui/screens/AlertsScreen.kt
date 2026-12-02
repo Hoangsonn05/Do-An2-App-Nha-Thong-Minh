@@ -14,12 +14,151 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
+import com.example.smarthomeai.cloud.CloudDeviceUiBridge
+import com.example.smarthomeai.cloud.CloudEventRecord
+import com.example.smarthomeai.cloud.CloudMapper
+import com.example.smarthomeai.cloud.rememberActiveCloudDeviceBridge
 import com.example.smarthomeai.data.*
 import com.example.smarthomeai.ui.components.*
 import com.example.smarthomeai.ui.theme.*
 
+internal data class ActivityEntry(
+    val id: String,
+    val title: String,
+    val timeLabel: String,
+    val timestamp: Long,
+    val seq: Long,
+    val fromCloud: Boolean
+)
+
+internal fun mapCloudEventToAlertType(type: String): AlertType = when {
+    type.startsWith("smoke_") -> AlertType.SMOKE
+    type in setOf(
+        "motion_alarm",
+        "proximity_alarm",
+        "alarm_started",
+        "motion_entry",
+        "motion_waiting",
+        "motion_home",
+        "motion_detected",
+        "proximity_detected",
+        "alarm_silent"
+    ) -> AlertType.MOTION
+    type in setOf("servo_overdue", "servo_blocked", "exit_waiting") -> AlertType.DOOR
+    else -> AlertType.ENVIRONMENT
+}
+
+internal fun mapCloudEventToAlertItem(
+    event: CloudEventRecord,
+    reviewed: Boolean = false
+): AlertItem? {
+    if (event.severity != "warn" && event.severity != "critical") return null
+    val ts = event.deviceTs?.takeIf { it > 0L } ?: event.receivedAt
+    val timeLabel = if (ts > 0L) "${nowString(ts)} · Cloud" else "Cloud"
+    return AlertItem(
+        type = mapCloudEventToAlertType(event.type),
+        title = cloudEventTitle(event.type),
+        time = timeLabel,
+        id = "cloud:${event.id}",
+        timestamp = ts,
+        reviewed = reviewed
+    )
+}
+
+internal fun mergeCloudAlerts(
+    localAlerts: List<AlertItem>,
+    cloudEvents: List<CloudEventRecord>,
+    reviewedCloudAlertIds: Set<String>
+): List<AlertItem> {
+    if (cloudEvents.isEmpty()) return localAlerts
+    val cloudAlerts = cloudEvents.mapNotNull { event ->
+        mapCloudEventToAlertItem(event, reviewed = "cloud:${event.id}" in reviewedCloudAlertIds)
+    }
+    if (cloudAlerts.isEmpty()) return localAlerts
+    return (cloudAlerts + localAlerts)
+        .distinctBy { it.id }
+        .sortedByDescending { it.timestamp }
+}
+
+internal fun mergeActivityEntries(
+    localEvents: List<DeviceEvent>,
+    cloudEvents: List<CloudEventRecord>
+): List<ActivityEntry> {
+    if (cloudEvents.isEmpty()) {
+        return localEvents.sortedByDescending { it.seq }.take(40).map { event ->
+            ActivityEntry(
+                id = event.id,
+                title = event.title,
+                timeLabel = event.timeLabel,
+                timestamp = event.timestamp,
+                seq = event.seq,
+                fromCloud = false
+            )
+        }
+    }
+
+    val seenIds = HashSet<String>(localEvents.size + cloudEvents.size)
+    val seenStreamSeq = HashSet<Pair<String, Long>>(localEvents.size + cloudEvents.size)
+    val seenKindSeqTs = HashSet<Triple<String, Long, Long>>(localEvents.size + cloudEvents.size)
+    val merged = ArrayList<ActivityEntry>(localEvents.size + cloudEvents.size)
+
+    for (local in localEvents) {
+        seenIds += local.id
+        seenStreamSeq += local.stream to local.seq
+        runCatching { CloudMapper.toCloudStream(local.stream) }.getOrNull()?.let { cloudStream ->
+            seenStreamSeq += cloudStream to local.seq
+        }
+        if (local.timestamp > 0L) {
+            seenKindSeqTs += Triple(local.kind, local.seq, local.timestamp)
+        }
+        merged += ActivityEntry(
+            id = local.id,
+            title = local.title,
+            timeLabel = local.timeLabel,
+            timestamp = local.timestamp,
+            seq = local.seq,
+            fromCloud = false
+        )
+    }
+
+    for (cloud in cloudEvents) {
+        if (cloud.id in seenIds) continue
+        if ((cloud.stream to cloud.seq) in seenStreamSeq) continue
+        val deviceTs = cloud.deviceTs?.takeIf { it > 0L }
+        if (deviceTs != null && Triple(cloud.type, cloud.seq, deviceTs) in seenKindSeqTs) continue
+        seenIds += cloud.id
+        seenStreamSeq += cloud.stream to cloud.seq
+        val ts = deviceTs ?: cloud.receivedAt
+        val timeLabel = if (ts > 0L) "${nowString(ts)} · Cloud" else "Cloud"
+        merged += ActivityEntry(
+            id = "cloud:${cloud.id}",
+            title = cloudEventTitle(cloud.type),
+            timeLabel = timeLabel,
+            timestamp = ts,
+            seq = cloud.seq,
+            fromCloud = true
+        )
+    }
+
+    return merged
+        .sortedWith(
+            compareByDescending<ActivityEntry> { it.timestamp }
+                .thenByDescending { it.seq }
+        )
+        .take(40)
+}
+
 @Composable
-fun AlertsScreen(state: SmartHomeState, onReview: (String) -> Unit, onReviewAll: () -> Unit, onNavigate: (String) -> Unit, selectedAlert: String? = null) {
+fun AlertsScreen(state: SmartHomeState, onReview: (String) -> Unit, onReviewAll: () -> Unit, onNavigate: (String) -> Unit, selectedAlert: String? = null,
+                 deviceBridge: CloudDeviceUiBridge? = rememberActiveCloudDeviceBridge()) {
+    val cloudSnapshot = if (deviceBridge != null) {
+        deviceBridge.cloudSnapshot.collectAsState().value
+    } else {
+        null
+    }
+    val cloudEvents = if (!state.esp32Online) cloudSnapshot?.recentEvents.orEmpty() else emptyList()
+    var reviewedCloudAlertIds by rememberSaveable { mutableStateOf(emptyList<String>()) }
+    val reviewedCloudSet = remember(reviewedCloudAlertIds) { reviewedCloudAlertIds.toSet() }
     var onlyUnread by rememberSaveable { mutableStateOf(false) }
     var category by rememberSaveable { mutableStateOf<AlertType?>(null) }
     var expandedIncident by rememberSaveable { mutableStateOf<String?>(null) }
@@ -35,9 +174,16 @@ fun AlertsScreen(state: SmartHomeState, onReview: (String) -> Unit, onReviewAll:
             listState.scrollToItem(0)
         }
     }
-    val alerts = state.alerts.filter { (!onlyUnread || !it.reviewed) && (category == null || it.type == category) }
+    val allAlerts = remember(state.alerts, cloudEvents, reviewedCloudSet) {
+        mergeCloudAlerts(state.alerts, cloudEvents, reviewedCloudSet)
+    }
+    val unreadCount = allAlerts.count { !it.reviewed }
+    val alerts = allAlerts.filter { (!onlyUnread || !it.reviewed) && (category == null || it.type == category) }
         .sortedByDescending { it.id == selectedAlert }
-    AppPage("Nhật ký", "", "alerts", onNavigate, unreadAlerts = state.alerts.count { !it.reviewed }, listState = listState) {
+    val activityEntries = remember(state.deviceEvents, cloudEvents) {
+        mergeActivityEntries(state.deviceEvents, cloudEvents)
+    }
+    AppPage("Nhật ký", "", "alerts", onNavigate, unreadAlerts = unreadCount, listState = listState) {
         state.syncMessage?.let { message -> item { Text(message,style=MaterialTheme.typography.bodySmall,color=OrangeWarn) } }
         item {
             Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
@@ -46,19 +192,35 @@ fun AlertsScreen(state: SmartHomeState, onReview: (String) -> Unit, onReviewAll:
             }
         }
         if(showActivity) {
-            if(state.deviceEvents.isEmpty()) item {EmptyHint("Chưa có hoạt động được đồng bộ từ ESP32.")}
-            items(state.deviceEvents.sortedByDescending {it.seq}.take(40),key={it.id}) {event ->
+            if(activityEntries.isEmpty()) item {EmptyHint("Chưa có hoạt động được đồng bộ từ ESP32.")}
+            items(activityEntries,key={it.id}) {entry ->
                 WhiteCard(Modifier.fillMaxWidth()) {
-                    Text(event.title,style=MaterialTheme.typography.bodyMedium)
-                    Text(event.timeLabel,style=MaterialTheme.typography.bodySmall,color=TextGray)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(entry.title,style=MaterialTheme.typography.bodyMedium,modifier=Modifier.weight(1f))
+                        if (entry.fromCloud) {
+                            StatusPill("Cloud", GreenOk, GreenSoft)
+                        }
+                    }
+                    Text(entry.timeLabel,style=MaterialTheme.typography.bodySmall,color=TextGray)
                 }
             }
         }
         if(!showActivity) {
         item {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("${state.alerts.count { !it.reviewed }} chưa kiểm tra", style = MaterialTheme.typography.bodyMedium, color = TextGray, modifier = Modifier.weight(1f))
-                TextButton(onClick = onReviewAll, enabled = state.alerts.any { !it.reviewed }) { Text("Đánh dấu tất cả") }
+                Text("$unreadCount chưa kiểm tra", style = MaterialTheme.typography.bodyMedium, color = TextGray, modifier = Modifier.weight(1f))
+                TextButton(
+                    onClick = {
+                        val cloudIds = allAlerts.map { it.id }.filter { it.startsWith("cloud:") }
+                        if (cloudIds.isNotEmpty()) {
+                            reviewedCloudAlertIds = (reviewedCloudAlertIds + cloudIds).distinct()
+                        }
+                        if (state.alerts.any { !it.reviewed }) {
+                            onReviewAll()
+                        }
+                    },
+                    enabled = allAlerts.any { !it.reviewed }
+                ) { Text("Đánh dấu tất cả") }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 FilterChip(onlyUnread, { onlyUnread = !onlyUnread }, label = { Text("Chưa kiểm tra") })
@@ -73,7 +235,7 @@ fun AlertsScreen(state: SmartHomeState, onReview: (String) -> Unit, onReviewAll:
                 }
             }
         }
-        if(alerts.isEmpty()) item { EmptyHint(if(state.alerts.isEmpty()) "Chưa có cảnh báo." else "Không có cảnh báo phù hợp.") }
+        if(alerts.isEmpty()) item { EmptyHint(if(allAlerts.isEmpty()) "Chưa có cảnh báo." else "Không có cảnh báo phù hợp.") }
         items(alerts, key = { it.id }) { alert ->
             WhiteCard(Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.Top) {
@@ -101,7 +263,18 @@ fun AlertsScreen(state: SmartHomeState, onReview: (String) -> Unit, onReviewAll:
                     }
                 }
                 if(alert.reviewed) Text("Đã kiểm tra", style = MaterialTheme.typography.bodySmall, color = TextGray, modifier = Modifier.padding(start = 36.dp, top = 10.dp))
-                else TextButton(onClick = { onReview(alert.id) }, modifier = Modifier.align(Alignment.End)) {
+                else TextButton(
+                    onClick = {
+                        if (alert.id.startsWith("cloud:")) {
+                            if (alert.id !in reviewedCloudAlertIds) {
+                                reviewedCloudAlertIds = reviewedCloudAlertIds + alert.id
+                            }
+                        } else {
+                            onReview(alert.id)
+                        }
+                    },
+                    modifier = Modifier.align(Alignment.End)
+                ) {
                     Icon(Icons.Default.Done, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Đã kiểm tra")
                 }
             }

@@ -13,6 +13,7 @@ import com.example.smarthomeai.cloud.CloudComponents
 import com.example.smarthomeai.cloud.CloudDeviceSnapshot
 import com.example.smarthomeai.cloud.CloudDeviceUiBridge
 import com.example.smarthomeai.cloud.CloudDeviceUiBridgeRegistry
+import com.example.smarthomeai.cloud.CloudEventRecord
 import com.example.smarthomeai.cloud.CloudFallbackObserver
 import com.example.smarthomeai.cloud.CloudFoundationFactory
 import com.example.smarthomeai.cloud.CloudGatewaySync
@@ -22,8 +23,10 @@ import com.example.smarthomeai.cloud.CloudStatus
 import com.example.smarthomeai.cloud.CloudUiBridgeRegistry
 import com.example.smarthomeai.cloud.CloudUiState
 import com.example.smarthomeai.cloud.DataSourceResolver
+import com.example.smarthomeai.cloud.EventSeverity
 import com.example.smarthomeai.cloud.GatewaySyncUiState
 import com.example.smarthomeai.cloud.toGatewayInput
+import com.example.smarthomeai.ui.components.cloudEventTitle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -35,6 +38,59 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.util.Collections
+
+internal class CloudCriticalAlertTracker(
+    initialSessionStartMs: Long = System.currentTimeMillis(),
+    private val maxTrackedIds: Int = MAX_TRACKED_CLOUD_ALERT_IDS
+) {
+    private var sessionStartMs: Long = initialSessionStartMs
+    private val notifiedEventIds = LinkedHashSet<String>()
+
+    @Synchronized
+    fun resetSession(nowMs: Long = System.currentTimeMillis()) {
+        sessionStartMs = nowMs
+        notifiedEventIds.clear()
+    }
+
+    @Synchronized
+    fun clear() {
+        notifiedEventIds.clear()
+    }
+
+    @Synchronized
+    fun selectNewAlerts(
+        events: List<CloudEventRecord>,
+        esp32Online: Boolean,
+        notifyEnabled: Boolean,
+        smokeAlertsEnabled: Boolean
+    ): List<CloudEventRecord> {
+        if (esp32Online || !notifyEnabled || events.isEmpty()) return emptyList()
+        val selected = mutableListOf<CloudEventRecord>()
+        for (event in events) {
+            if (event.severity != EventSeverity.CRITICAL.wireValue) continue
+            if (event.receivedAt <= sessionStartMs) continue
+            if (event.id in notifiedEventIds) continue
+            if (event.type.startsWith("smoke_") && !smokeAlertsEnabled) continue
+            rememberIdLocked(event.id)
+            selected += event
+        }
+        return selected
+    }
+
+    private fun rememberIdLocked(id: String) {
+        if (notifiedEventIds.size >= maxTrackedIds) {
+            val oldest = notifiedEventIds.firstOrNull()
+            if (oldest != null) {
+                notifiedEventIds.remove(oldest)
+            }
+        }
+        notifiedEventIds.add(id)
+    }
+
+    companion object {
+        const val MAX_TRACKED_CLOUD_ALERT_IDS: Int = 200
+    }
+}
 
 class SmartHomeViewModel internal constructor(
     app: Application,
@@ -160,6 +216,7 @@ class SmartHomeViewModel internal constructor(
     private var overdueHandled = false
     private var environmentGate = EnvironmentEvents()
     private val smokeCoordinator = SmokeVentilationCoordinator()
+    private val cloudAlertTracker = CloudCriticalAlertTracker()
     private var clockSyncedBoot = ""
     private val faceAccess = com.example.smarthomeai.face.FaceAccessSession()
 
@@ -201,6 +258,27 @@ class SmartHomeViewModel internal constructor(
                 }
             }
         }
+        viewModelScope.launch {
+            cloudSnapshot
+                .map { it?.recentEvents.orEmpty() }
+                .distinctUntilChanged()
+                .collect { recentEvents ->
+                    val current = _state.value
+                    val alertsToNotify = cloudAlertTracker.selectNewAlerts(
+                        events = recentEvents,
+                        esp32Online = current.esp32Online,
+                        notifyEnabled = current.notifyEnabled,
+                        smokeAlertsEnabled = current.smokeAlertsEnabled
+                    )
+                    alertsToNotify.forEach { event ->
+                        notifier.notify(
+                            cloudEventTitle(event.type),
+                            "Cảnh báo từ xa qua Cloud · Chạm để xem Nhật ký.",
+                            "cloud:${event.id}"
+                        )
+                    }
+                }
+        }
         viewModelScope.launch(Dispatchers.IO) { val saved = storage.samples(); _state.update { it.copy(samples = (saved + it.samples).distinctBy { p -> p.timestamp }.sortedBy { p -> p.timestamp }) } }
         viewModelScope.launch(Dispatchers.IO) {
             _state.collectLatest { delay(500); storage.save(it) }
@@ -236,12 +314,14 @@ class SmartHomeViewModel internal constructor(
         }
     }
     private fun finishLogin(email: String) {
+        cloudAlertTracker.resetSession()
         _reauthRequired.value = false
         cloudManager.setReauthRequired(false)
         _state.update { it.copy(userEmail = email) }; _loggedIn.value = true; refresh()
     }
     fun logout() {
         cancelCloudCommandJobs()
+        cloudAlertTracker.resetSession()
         verifyLiveFace(null)
         observedCloudUid = null
         _reauthRequired.value = false

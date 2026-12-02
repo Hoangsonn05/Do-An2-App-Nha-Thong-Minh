@@ -194,7 +194,11 @@ data class GatewayStateSnapshot(
     val smokeAlert: Boolean? = null,
     val window: Boolean? = null,
     val fan: Boolean? = null,
-    val longSensors: LongSensorReadings? = null
+    val longSensors: LongSensorReadings? = null,
+    val clothesRetracted: Boolean? = null,
+    val raining: Boolean? = null,
+    val rainRetractEnabled: Boolean? = null,
+    val doorBlocked: Boolean? = null
 )
 
 data class CloudTelemetrySnapshot(
@@ -225,7 +229,8 @@ data class CloudDeviceSnapshot(
     val loading: Boolean = false,
     val error: CloudError? = null,
     val errorMessage: String? = null,
-    val deviceState: GatewayStateSnapshot? = null
+    val deviceState: GatewayStateSnapshot? = null,
+    val recentTelemetry: List<CloudTelemetrySnapshot> = emptyList()
 ) {
     val effectiveState: GatewayStateSnapshot?
         get() = when {
@@ -239,6 +244,7 @@ data class CloudDeviceSnapshot(
             deviceState?.receivedAt ?: 0L,
             gatewayState?.receivedAt ?: 0L,
             latestTelemetry?.receivedAt ?: 0L,
+            recentTelemetry.maxOfOrNull { it.receivedAt } ?: 0L,
             recentEvents.maxOfOrNull { it.receivedAt } ?: 0L
         ).takeIf { it > 0L }
 

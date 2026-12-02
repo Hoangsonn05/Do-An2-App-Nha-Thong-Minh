@@ -38,7 +38,8 @@ class CloudFallbackObserver(
     private val deviceRepository: CloudDeviceRepository,
     private val debounceMs: Long = DEFAULT_FALLBACK_DEBOUNCE_MS,
     private val eventsLimit: Int = DEFAULT_EVENTS_LIMIT,
-    private val workContext: CoroutineContext = EmptyCoroutineContext
+    private val workContext: CoroutineContext = EmptyCoroutineContext,
+    private val telemetryLimit: Int = DEFAULT_TELEMETRY_LIMIT
 ) {
 
     private data class FallbackSessionKey(
@@ -148,6 +149,7 @@ class CloudFallbackObserver(
             var gatewayState: GatewayStateSnapshot? = null
             var deviceState: GatewayStateSnapshot? = null
             var latestTelemetry: CloudTelemetrySnapshot? = null
+            var recentTelemetry: List<CloudTelemetrySnapshot> = emptyList()
             var recentEvents: List<CloudEventRecord> = emptyList()
             val completedBranches = EnumSet.noneOf(StreamBranch::class.java)
             val branchErrors = EnumMap<StreamBranch, Pair<CloudError, String?>>(StreamBranch::class.java)
@@ -168,7 +170,8 @@ class CloudFallbackObserver(
                     loading = isLoading,
                     error = firstError?.first,
                     errorMessage = firstError?.let { (err, msg) -> msg ?: defaultErrorMessage(err) },
-                    deviceState = deviceState
+                    deviceState = deviceState,
+                    recentTelemetry = recentTelemetry
                 )
             }
 
@@ -229,8 +232,12 @@ class CloudFallbackObserver(
                 }
 
                 launch {
-                    deviceRepository.observeLatestTelemetry(uid, homeId, deviceId).collect { result ->
-                        if (handleResult(StreamBranch.TELEMETRY, result) { latestTelemetry = it }) {
+                    deviceRepository.observeRecentTelemetry(uid, homeId, deviceId, telemetryLimit).collect { result ->
+                        if (handleResult(StreamBranch.TELEMETRY, result) {
+                                recentTelemetry = it
+                                latestTelemetry = it.lastOrNull()
+                            }
+                        ) {
                             return@collect
                         }
                     }
@@ -274,5 +281,6 @@ class CloudFallbackObserver(
         const val DEFAULT_FALLBACK_DEBOUNCE_MS: Long = 5_000L
         const val FAST_FALLBACK_DEBOUNCE_MS: Long = 2_500L
         const val DEFAULT_EVENTS_LIMIT: Int = 20
+        const val DEFAULT_TELEMETRY_LIMIT: Int = 60
     }
 }

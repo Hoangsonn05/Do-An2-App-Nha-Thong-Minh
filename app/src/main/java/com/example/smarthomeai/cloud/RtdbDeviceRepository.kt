@@ -197,7 +197,11 @@ class RtdbDeviceRepository(
             rawSmokeAlert = valuesNode.child("smokeAlert").value,
             rawWindow = valuesNode.child("window").value,
             rawFan = valuesNode.child("fan").value,
-            rawLongSensors = valuesNode.child("longSensors").value
+            rawLongSensors = valuesNode.child("longSensors").value,
+            rawClothesRetracted = valuesNode.child("clothesRetracted").value,
+            rawRaining = valuesNode.child("raining").value,
+            rawRainRetractEnabled = valuesNode.child("rainRetractEnabled").value,
+            rawDoorBlocked = valuesNode.child("doorBlocked").value
         )
         return if (parsed != null) {
             CloudResult.Ok(parsed)
@@ -246,6 +250,49 @@ class RtdbDeviceRepository(
                         CloudError.InvalidData,
                         "Malformed telemetry snapshot for $deviceId."
                     )
+                }
+            }
+        }
+    }
+
+    override fun observeRecentTelemetry(
+        expectedUid: String,
+        homeId: String,
+        deviceId: String,
+        limit: Int
+    ): Flow<CloudResult<List<CloudTelemetrySnapshot>>> {
+        val boundedLimit = limit.coerceIn(1, MAX_OBSERVE_TELEMETRY_LIMIT)
+        return observeDeviceQuery(
+            expectedUid = expectedUid,
+            homeId = homeId,
+            deviceId = deviceId,
+            queryProvider = { db ->
+                db.getReference(RtdbPaths.deviceTelemetryPath(homeId, deviceId))
+                    .orderByKey()
+                    .limitToLast(boundedLimit)
+            }
+        ) { snapshot ->
+            if (!snapshot.exists() || !snapshot.hasChildren()) {
+                CloudResult.Ok(emptyList())
+            } else {
+                val parsed = snapshot.children.mapNotNull { child ->
+                    val valuesNode = child.child("values")
+                    parseTelemetryValues(
+                        recordId = child.key,
+                        rawTemp = valuesNode.child("temp").value,
+                        rawHum = valuesNode.child("hum").value,
+                        rawReceivedAt = child.child("receivedAt").value,
+                        rawDeviceTs = child.child("deviceTs").value,
+                        rawSmokePpm = valuesNode.child("smokePpm").value
+                    )
+                }
+                if (parsed.isEmpty()) {
+                    CloudResult.Err(
+                        CloudError.InvalidData,
+                        "Malformed telemetry entries for $deviceId."
+                    )
+                } else {
+                    CloudResult.Ok(sortRecentTelemetryAscending(parsed, boundedLimit))
                 }
             }
         }
@@ -799,6 +846,7 @@ class RtdbDeviceRepository(
     companion object {
         private const val MAX_CURSOR_LIMIT: Int = 500
         private const val MAX_OBSERVE_EVENTS_LIMIT: Int = 100
+        private const val MAX_OBSERVE_TELEMETRY_LIMIT: Int = 120
         // Guard constant to reject any accidental map key carrying LAN secret material.
         private const val FORBIDDEN_SECRET_KEY: String = "deviceKey"
 
@@ -945,7 +993,11 @@ class RtdbDeviceRepository(
             rawSmokeAlert: Any? = null,
             rawWindow: Any? = null,
             rawFan: Any? = null,
-            rawLongSensors: Any? = null
+            rawLongSensors: Any? = null,
+            rawClothesRetracted: Any? = null,
+            rawRaining: Any? = null,
+            rawRainRetractEnabled: Any? = null,
+            rawDoorBlocked: Any? = null
         ): GatewayStateSnapshot? {
             val online = safeBoolean(rawOnline) ?: return null
             val receivedAt = safeLong(rawReceivedAt)?.takeIf { it > 0L } ?: return null
@@ -968,6 +1020,10 @@ class RtdbDeviceRepository(
             val smokeAlert = safeBoolean(rawSmokeAlert)
             val window = safeBoolean(rawWindow)
             val fan = safeBoolean(rawFan)
+            val clothesRetracted = safeBoolean(rawClothesRetracted)
+            val raining = safeBoolean(rawRaining)
+            val rainRetractEnabled = safeBoolean(rawRainRetractEnabled)
+            val doorBlocked = safeBoolean(rawDoorBlocked)
             return GatewayStateSnapshot(
                 online = online,
                 reportedBy = reportedBy,
@@ -985,7 +1041,11 @@ class RtdbDeviceRepository(
                 smokeAlert = smokeAlert,
                 window = window,
                 fan = fan,
-                longSensors = LongSensorReadings.fromGateway(rawLongSensors)
+                longSensors = LongSensorReadings.fromGateway(rawLongSensors),
+                clothesRetracted = clothesRetracted,
+                raining = raining,
+                rainRetractEnabled = rainRetractEnabled,
+                doorBlocked = doorBlocked
             )
         }
 
@@ -1016,6 +1076,16 @@ class RtdbDeviceRepository(
                 smokePpm = smokePpm
             )
         }
+
+        internal fun sortRecentTelemetryAscending(
+            records: List<CloudTelemetrySnapshot>,
+            limit: Int = MAX_OBSERVE_TELEMETRY_LIMIT
+        ): List<CloudTelemetrySnapshot> = records
+            .sortedWith(
+                compareBy<CloudTelemetrySnapshot> { it.recordId }
+                    .thenBy { it.receivedAt }
+            )
+            .takeLast(limit.coerceIn(1, MAX_OBSERVE_TELEMETRY_LIMIT))
 
         internal fun parseEventValues(
             id: String?,

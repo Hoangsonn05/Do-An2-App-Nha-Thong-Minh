@@ -15,6 +15,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import com.example.smarthomeai.cloud.CloudDeviceSnapshot
+import com.example.smarthomeai.cloud.CloudDeviceUiBridge
+import com.example.smarthomeai.cloud.CloudTelemetrySnapshot
+import com.example.smarthomeai.cloud.DataSource
+import com.example.smarthomeai.cloud.DataSourceResolver
+import com.example.smarthomeai.cloud.ResolvedDataSource
+import com.example.smarthomeai.cloud.rememberActiveCloudDeviceBridge
 import com.example.smarthomeai.data.*
 import com.example.smarthomeai.ui.components.*
 import com.example.smarthomeai.ui.theme.*
@@ -26,13 +33,79 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
+internal fun mergeCloudTelemetrySamples(
+    localSamples: List<SensorSample>,
+    cloudTelemetry: List<CloudTelemetrySnapshot>,
+    requireTempHum: Boolean = true
+): List<SensorSample> {
+    if (cloudTelemetry.isEmpty()) return localSamples.sortedBy { it.timestamp }
+    val buckets = LinkedHashMap<Long, SensorSample>(localSamples.size + cloudTelemetry.size)
+    for (local in localSamples) {
+        buckets[local.timestamp / 60_000L] = local
+    }
+    for (record in cloudTelemetry) {
+        val ts = record.deviceTs?.takeIf { it > 0L } ?: record.receivedAt
+        if (ts <= 0L) continue
+        val temp = record.temp
+        val hum = record.hum
+        val smokePpm = record.smokePpm
+        if (requireTempHum) {
+            if (temp == null || hum == null) continue
+        } else if (smokePpm == null) {
+            continue
+        }
+        val bucket = ts / 60_000L
+        val existing = buckets[bucket]
+        if (existing == null) {
+            buckets[bucket] = SensorSample(
+                timestamp = ts,
+                temperature = temp ?: 0,
+                humidity = hum ?: 0,
+                smokePpm = smokePpm
+            )
+        } else if (existing.smokePpm == null && smokePpm != null) {
+            buckets[bucket] = existing.copy(smokePpm = smokePpm)
+        }
+    }
+    return buckets.values.sortedBy { it.timestamp }
+}
+
 @Composable
 fun EnvironmentScreen(state: SmartHomeState, onRefresh: () -> Unit, onNavigate: (String) -> Unit,
                       onEnvironmentConfig: (Boolean, Int, Int, Int) -> Unit = { _, _, _, _ -> },
                       onBack: () -> Unit = { onNavigate("home") }, mainPage: Boolean = false,
-                      onSmokeConfig: (Boolean, Int, Boolean) -> Unit = { _, _, _ -> }) {
+                      onSmokeConfig: (Boolean, Int, Boolean) -> Unit = { _, _, _ -> },
+                      deviceBridge: CloudDeviceUiBridge? = rememberActiveCloudDeviceBridge()) {
+    val cloudSnapshot = if (deviceBridge != null) {
+        deviceBridge.cloudSnapshot.collectAsState().value
+    } else {
+        null
+    }
+    val resolvedSource = remember(state.esp32Online, state.lastSeen, cloudSnapshot) {
+        DataSourceResolver.resolve(
+            esp32Online = state.esp32Online,
+            localLastSeen = state.lastSeen,
+            snapshot = cloudSnapshot
+        )
+    }
+    val cloudFallbackSnapshot = cloudSnapshot?.takeIf { resolvedSource.source == DataSource.CLOUD }
+    val refreshAll: () -> Unit = {
+        if (!state.esp32Online) {
+            deviceBridge?.retrySync()
+        }
+        onRefresh()
+    }
     var metric by rememberSaveable { mutableStateOf("temp") }
     var range by rememberSaveable { mutableStateOf(HistoryRange.LIVE) }
+    LaunchedEffect(cloudFallbackSnapshot, state.liveSamples.isEmpty()) {
+        if (cloudFallbackSnapshot != null &&
+            range == HistoryRange.LIVE &&
+            state.liveSamples.isEmpty() &&
+            cloudFallbackSnapshot.recentTelemetry.isNotEmpty()
+        ) {
+            range = HistoryRange.DAY
+        }
+    }
     var exportRange by rememberSaveable { mutableStateOf(HistoryRange.DAY) }
     var showConfig by rememberSaveable { mutableStateOf(false) }
     var showSmokeConfig by rememberSaveable { mutableStateOf(false) }
@@ -42,7 +115,17 @@ fun EnvironmentScreen(state: SmartHomeState, onRefresh: () -> Unit, onNavigate: 
     var showLogs by rememberSaveable { mutableStateOf(false) }
     var metricMenu by remember { mutableStateOf(false) }
     var logFilter by rememberSaveable { mutableStateOf("all") }
-    val samples = if(range==HistoryRange.LIVE) state.liveSamples.inRange(HistoryRange.LIVE) else state.samples.inRange(range)
+    val samples = remember(range, metric, state.liveSamples, state.samples, cloudFallbackSnapshot) {
+        when {
+            range == HistoryRange.LIVE -> state.liveSamples.inRange(HistoryRange.LIVE)
+            cloudFallbackSnapshot != null -> mergeCloudTelemetrySamples(
+                localSamples = state.samples,
+                cloudTelemetry = cloudFallbackSnapshot.recentTelemetry,
+                requireTempHum = metric != "smoke"
+            ).inRange(range)
+            else -> state.samples.inRange(range)
+        }
+    }
     val chartSamples = if(metric == "smoke") samples.filter { it.smokePpm != null } else samples
     val summary = when(metric) {
         "temp" -> summarize(samples, true)
@@ -69,8 +152,17 @@ fun EnvironmentScreen(state: SmartHomeState, onRefresh: () -> Unit, onNavigate: 
     }
     val logs = state.logs.filter { logFilter == "all" || if(logFilter == "motion") it.kind == "motion" else it.kind != "motion" }
     AppPage("Cảm biến", "", if(mainPage) "sensors" else "env", onNavigate, if(mainPage) null else onBack) {
-        item { ConnectionCard(state, onRefresh) }
-        item { LiveSensorsCard(state) }
+        item { ConnectionCard(state, refreshAll) }
+        if (!state.esp32Online) {
+            item {
+                DataSourceStatusRow(
+                    resolved = resolvedSource,
+                    fallbackLoading = cloudSnapshot?.loading == true,
+                    fallbackErrorMessage = cloudSnapshot?.errorMessage
+                )
+            }
+        }
+        item { LiveSensorsCard(state, cloudFallbackSnapshot, resolvedSource) }
         item {
             WhiteCard(Modifier.fillMaxWidth()) {
                 SettingsLink("Cảnh báo môi trường", Icons.Default.Thermostat,
@@ -98,7 +190,7 @@ fun EnvironmentScreen(state: SmartHomeState, onRefresh: () -> Unit, onNavigate: 
                             DropdownMenuItem(text = { Text("Khói MQ-2") }, onClick = { metric = "smoke"; metricMenu = false })
                         }
                     }
-                    IconButton(onClick = onRefresh) { Icon(Icons.Default.Refresh, "Làm mới dữ liệu", tint = TextGray) }
+                    IconButton(onClick = refreshAll) { Icon(Icons.Default.Refresh, "Làm mới dữ liệu", tint = TextGray) }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     HistoryRange.entries.forEach { option -> FilterChip(range == option, { range = option }, label = { Text(option.label) }) }
@@ -169,7 +261,109 @@ fun EnvironmentScreen(state: SmartHomeState, onRefresh: () -> Unit, onNavigate: 
 }
 
 @Composable
-fun LiveSensorsCard(state: SmartHomeState) {
+fun LiveSensorsCard(
+    state: SmartHomeState,
+    cloudSnapshot: CloudDeviceSnapshot? = null,
+    resolvedSource: ResolvedDataSource? = null
+) {
+    if (cloudSnapshot != null && resolvedSource?.source == DataSource.CLOUD) {
+        val effective = cloudSnapshot.effectiveState
+        val temp = cloudSnapshot.effectiveTemp()
+        val hum = cloudSnapshot.effectiveHum()
+        val smokePpm = cloudSnapshot.effectiveSmokePpm()
+        val cloudSmokeHazard = effective?.smokeAlert == true || (smokePpm != null && smokePpm >= state.smokeLimit)
+        val updatedLabel = resolvedSource.updatedAt?.takeIf { it > 0L }?.let(::timeOnly) ?: "—"
+        WhiteCard(Modifier.fillMaxWidth()) {
+            Text(
+                text = if (resolvedSource.canRemoteControl) "Dữ liệu trực tiếp (Cloud)" else "Dữ liệu từ Cloud",
+                style = MaterialTheme.typography.titleMedium
+            )
+            Text(
+                text = "Nguồn: Cloud · cập nhật lúc $updatedLabel",
+                style = MaterialTheme.typography.bodySmall,
+                color = if (resolvedSource.isStale) OrangeWarn else TextGray
+            )
+            Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                Column(Modifier.weight(1f)) {
+                    Text("Nhiệt độ DHT22", style = MaterialTheme.typography.bodySmall, color = TextGray)
+                    Text(
+                        text = temp?.let { "$it°C" } ?: "—",
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = if (state.environmentAlerts && (temp ?: Int.MIN_VALUE) >= state.temperatureLimit) RedAlert else Blue600
+                    )
+                }
+                Column(Modifier.weight(1f)) {
+                    Text("Độ ẩm", style = MaterialTheme.typography.bodySmall, color = TextGray)
+                    Text(
+                        text = hum?.let { "$it%" } ?: "—",
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = if (state.environmentAlerts && (hum ?: Int.MIN_VALUE) >= state.humidityLimit) RedAlert else Blue600
+                    )
+                }
+            }
+            HorizontalDivider(color = Outline)
+            SensorDetail(
+                "Chuyển động",
+                when (effective?.motion) {
+                    true -> "Phát hiện"
+                    false -> "Không phát hiện"
+                    null -> "Chưa có dữ liệu"
+                }
+            )
+            effective?.doorBlocked?.let { blocked ->
+                SensorDetail("Vật cản cửa", if (blocked) "Có vật cản" else "Không có vật cản")
+            }
+            SensorDetail(
+                "Mưa",
+                when (effective?.raining) {
+                    true -> "Có mưa"
+                    false -> "Không có mưa"
+                    null -> "Chưa có dữ liệu"
+                }
+            )
+            effective?.clothesRetracted?.let { retracted ->
+                SensorDetail("Giàn phơi", if (retracted) "Đã thu vào" else "Đang phơi ngoài")
+            }
+            SensorDetail(
+                "Khói MQ-2",
+                when {
+                    smokePpm != null -> if (cloudSmokeHazard) "$smokePpm ppm · Vượt ngưỡng" else "$smokePpm ppm"
+                    effective?.smokeAlert == true -> "Phát hiện khói"
+                    else -> "Chưa có dữ liệu"
+                }
+            )
+            effective?.window?.let { win ->
+                SensorDetail("Cửa sổ", if (win) "Đang mở" else "Đã đóng")
+            }
+            effective?.fan?.let { fan ->
+                SensorDetail("Quạt thông gió", if (fan) "Đang bật" else "Đang tắt")
+            }
+            SensorDetail(
+                "Báo động",
+                when (effective?.alarm) {
+                    true -> "Đang bật"
+                    false -> "Đang tắt"
+                    null -> "Chưa có dữ liệu"
+                }
+            )
+            if (resolvedSource.isStale) {
+                Text(
+                    "Dữ liệu Cloud có thể đã cũ · đang chờ thiết bị cập nhật.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = OrangeWarn,
+                    modifier = Modifier.padding(top = 8.dp)
+                )
+            }
+            Text(
+                if (state.environmentAlerts) "Nóng từ ${state.temperatureLimit}°C · Lạnh từ ${state.coldLimit}°C trở xuống."
+                else "Bật Cảnh báo môi trường bên dưới để nhận thông báo vượt ngưỡng.",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextGray,
+                modifier = Modifier.padding(top = 8.dp)
+            )
+        }
+        return
+    }
     val h=state.hardware
     WhiteCard(Modifier.fillMaxWidth()) {
         Text(if(state.esp32Online) "Dữ liệu trực tiếp" else "Dữ liệu lần cuối",style=MaterialTheme.typography.titleMedium)
