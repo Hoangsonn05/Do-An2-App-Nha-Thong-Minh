@@ -16,6 +16,7 @@ import com.example.smarthomeai.data.SmartHomeState
  */
 object DataSourceResolver {
     const val STALE_THRESHOLD_MS: Long = 300_000L
+    const val DEVICE_CONTROL_FRESH_MS: Long = 60_000L
 
     fun resolve(
         state: SmartHomeState,
@@ -41,7 +42,25 @@ object DataSourceResolver {
                 updatedAt = validLocalLastSeen,
                 deviceTs = null,
                 isStale = false,
-                gatewayOnline = true
+                gatewayOnline = true,
+                deviceOnline = snapshot?.deviceState?.online,
+                canRemoteControl = false
+            )
+        }
+
+        val deviceState = snapshot?.deviceState
+        val deviceFresh = deviceState != null &&
+            deviceState.online &&
+            (nowMs - deviceState.receivedAt) in Long.MIN_VALUE..DEVICE_CONTROL_FRESH_MS
+        if (deviceFresh && deviceState != null) {
+            return ResolvedDataSource(
+                source = DataSource.CLOUD,
+                updatedAt = deviceState.receivedAt,
+                deviceTs = deviceState.deviceTs,
+                isStale = false,
+                gatewayOnline = snapshot.gatewayState?.online,
+                deviceOnline = true,
+                canRemoteControl = true
             )
         }
 
@@ -49,13 +68,15 @@ object DataSourceResolver {
         val cloudReceivedAt = snapshot?.bestReceivedAt ?: 0L
         if (snapshot != null && cloudReceivedAt > 0L && cloudReceivedAt > safeLocalLastSeen) {
             val isStale = ((nowMs - cloudReceivedAt) > STALE_THRESHOLD_MS) ||
-                (snapshot.gatewayState?.online == false)
+                (snapshot.effectiveState?.online == false)
             return ResolvedDataSource(
                 source = DataSource.CLOUD,
                 updatedAt = cloudReceivedAt,
                 deviceTs = snapshot.bestDeviceTs,
                 isStale = isStale,
-                gatewayOnline = snapshot.gatewayState?.online
+                gatewayOnline = snapshot.gatewayState?.online,
+                deviceOnline = deviceState?.online,
+                canRemoteControl = false
             )
         }
 

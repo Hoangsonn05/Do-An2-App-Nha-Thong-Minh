@@ -142,6 +142,41 @@ enum class DataSource {
     NONE
 }
 
+enum class CloudCommandType(val wireValue: String) {
+    LIGHT_SET("light.set"),
+    DOOR_SET("door.set"),
+    ALARM_SET("alarm.set"),
+    MODE_SET("mode.set"),
+    CLOTHES_SET("clothes.set"),
+    WINDOW_SET("window.set"),
+    FAN_SET("fan.set");
+
+    companion object {
+        fun fromWire(value: String?): CloudCommandType? =
+            entries.firstOrNull { it.wireValue == value }
+    }
+}
+
+enum class CloudAckResult(val wireValue: String) {
+    OK("ok"),
+    FAILED("failed"),
+    REJECTED("rejected"),
+    EXPIRED("expired");
+
+    companion object {
+        fun fromWire(value: String?): CloudAckResult? =
+            entries.firstOrNull { it.wireValue == value }
+    }
+}
+
+data class CloudCommandAck(
+    val cmdId: String,
+    val result: CloudAckResult,
+    val reportedBy: String? = null,
+    val receivedAt: Long,
+    val deviceTs: Long? = null
+)
+
 data class GatewayStateSnapshot(
     val online: Boolean,
     val reportedBy: String? = null,
@@ -189,17 +224,28 @@ data class CloudDeviceSnapshot(
     val recentEvents: List<CloudEventRecord> = emptyList(),
     val loading: Boolean = false,
     val error: CloudError? = null,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val deviceState: GatewayStateSnapshot? = null
 ) {
+    val effectiveState: GatewayStateSnapshot?
+        get() = when {
+            deviceState != null && gatewayState != null ->
+                if (deviceState.receivedAt >= gatewayState.receivedAt) deviceState else gatewayState
+            else -> deviceState ?: gatewayState
+        }
+
     val bestReceivedAt: Long?
         get() = maxOf(
+            deviceState?.receivedAt ?: 0L,
             gatewayState?.receivedAt ?: 0L,
             latestTelemetry?.receivedAt ?: 0L,
             recentEvents.maxOfOrNull { it.receivedAt } ?: 0L
         ).takeIf { it > 0L }
 
     val bestDeviceTs: Long?
-        get() = gatewayState?.deviceTs?.takeIf { it > 0L }
+        get() = effectiveState?.deviceTs?.takeIf { it > 0L }
+            ?: deviceState?.deviceTs?.takeIf { it > 0L }
+            ?: gatewayState?.deviceTs?.takeIf { it > 0L }
             ?: latestTelemetry?.deviceTs?.takeIf { it > 0L }
 }
 
@@ -208,5 +254,7 @@ data class ResolvedDataSource(
     val updatedAt: Long? = null,
     val deviceTs: Long? = null,
     val isStale: Boolean,
-    val gatewayOnline: Boolean? = null
+    val gatewayOnline: Boolean? = null,
+    val deviceOnline: Boolean? = null,
+    val canRemoteControl: Boolean = false
 )

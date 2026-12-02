@@ -36,10 +36,16 @@ object CloudMapper {
     const val MIN_CONFIG_SMOKE_LIMIT: Int = 50
     const val MAX_CONFIG_SMOKE_LIMIT: Int = 5_000
 
+    const val DEFAULT_COMMAND_TTL_MS: Long = 30_000L
+    const val MIN_COMMAND_TTL_MS: Long = 1_000L
+    const val MAX_COMMAND_TTL_MS: Long = 300_000L
+
     val SERVER_TIMESTAMP_PLACEHOLDER: Map<String, String> = mapOf(".sv" to "timestamp")
 
     private const val FORBIDDEN_SECRET_TOKEN: String = "deviceKey"
     private const val HEX_DIGITS: String = "0123456789abcdef"
+    private val ALLOWED_COMMAND_PARAM_KEYS = setOf("on", "mode", "value")
+    private val ALLOWED_CLOUD_MODES = setOf("HOME", "AWAY")
 
     private val CRITICAL_EVENT_KINDS = setOf(
         "alarm_started",
@@ -322,5 +328,79 @@ object CloudMapper {
             }
         }
         return eventId to payload
+    }
+
+    fun buildCommandPayload(
+        type: CloudCommandType,
+        params: Map<String, Any>,
+        createdByUid: String,
+        timestampValue: Any,
+        ttlMs: Long = DEFAULT_COMMAND_TTL_MS
+    ): Map<String, Any> {
+        val validUid = RtdbPaths.requireValidUid(createdByUid)
+        require(ttlMs in MIN_COMMAND_TTL_MS..MAX_COMMAND_TTL_MS) {
+            "ttlMs must be within $MIN_COMMAND_TTL_MS..$MAX_COMMAND_TTL_MS."
+        }
+        require(params.isNotEmpty()) { "Command params must not be empty." }
+
+        val cleanParams = LinkedHashMap<String, Any>(params.size)
+        for ((key, rawValue) in params) {
+            validateNoSecretToken(key, "Command param key")
+            require(key in ALLOWED_COMMAND_PARAM_KEYS) {
+                "Unsupported command param key: $key."
+            }
+            when (key) {
+                "on" -> {
+                    require(rawValue is Boolean) { "Param 'on' must be a Boolean." }
+                    cleanParams[key] = rawValue
+                }
+                "mode" -> {
+                    require(rawValue is String) { "Param 'mode' must be a String." }
+                    val cleanMode = rawValue.trim()
+                    require(cleanMode.isNotEmpty() && cleanMode.length <= MAX_MODE_LENGTH) {
+                        "Param 'mode' must be 1..$MAX_MODE_LENGTH characters."
+                    }
+                    validateNoSecretToken(cleanMode, "Command param mode")
+                    cleanParams[key] = cleanMode
+                }
+                "value" -> {
+                    require(rawValue is Number && rawValue.toDouble().isFinite()) {
+                        "Param 'value' must be a finite Number."
+                    }
+                    cleanParams[key] = rawValue
+                }
+            }
+        }
+
+        when (type) {
+            CloudCommandType.MODE_SET -> {
+                require(cleanParams.size == 1 && cleanParams.containsKey("mode")) {
+                    "MODE_SET requires exactly the 'mode' param."
+                }
+                val mode = cleanParams["mode"] as String
+                require(mode in ALLOWED_CLOUD_MODES) {
+                    "Cloud MODE_SET only supports HOME or AWAY."
+                }
+            }
+            CloudCommandType.LIGHT_SET,
+            CloudCommandType.DOOR_SET,
+            CloudCommandType.ALARM_SET,
+            CloudCommandType.CLOTHES_SET,
+            CloudCommandType.WINDOW_SET,
+            CloudCommandType.FAN_SET -> {
+                require(cleanParams.size == 1 && cleanParams.containsKey("on")) {
+                    "${type.name} requires exactly the 'on' Boolean param."
+                }
+            }
+        }
+
+        return linkedMapOf(
+            "type" to type.wireValue,
+            "params" to cleanParams,
+            "createdBy" to validUid,
+            "status" to "pending",
+            "createdAt" to timestampValue,
+            "ttlMs" to ttlMs
+        )
     }
 }

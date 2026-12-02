@@ -49,6 +49,7 @@ class CloudFallbackObserver(
 
     private enum class StreamBranch {
         GATEWAY_STATE,
+        DEVICE_STATE,
         TELEMETRY,
         EVENTS
     }
@@ -145,6 +146,7 @@ class CloudFallbackObserver(
         coroutineScope {
             val stateLock = Any()
             var gatewayState: GatewayStateSnapshot? = null
+            var deviceState: GatewayStateSnapshot? = null
             var latestTelemetry: CloudTelemetrySnapshot? = null
             var recentEvents: List<CloudEventRecord> = emptyList()
             val completedBranches = EnumSet.noneOf(StreamBranch::class.java)
@@ -165,7 +167,8 @@ class CloudFallbackObserver(
                     recentEvents = recentEvents,
                     loading = isLoading,
                     error = firstError?.first,
-                    errorMessage = firstError?.let { (err, msg) -> msg ?: defaultErrorMessage(err) }
+                    errorMessage = firstError?.let { (err, msg) -> msg ?: defaultErrorMessage(err) },
+                    deviceState = deviceState
                 )
             }
 
@@ -218,6 +221,14 @@ class CloudFallbackObserver(
                 }
 
                 launch {
+                    deviceRepository.observeDeviceState(uid, homeId, deviceId).collect { result ->
+                        if (handleResult(StreamBranch.DEVICE_STATE, result) { deviceState = it }) {
+                            return@collect
+                        }
+                    }
+                }
+
+                launch {
                     deviceRepository.observeLatestTelemetry(uid, homeId, deviceId).collect { result ->
                         if (handleResult(StreamBranch.TELEMETRY, result) { latestTelemetry = it }) {
                             return@collect
@@ -261,6 +272,7 @@ class CloudFallbackObserver(
 
     companion object {
         const val DEFAULT_FALLBACK_DEBOUNCE_MS: Long = 5_000L
+        const val FAST_FALLBACK_DEBOUNCE_MS: Long = 2_500L
         const val DEFAULT_EVENTS_LIMIT: Int = 20
     }
 }

@@ -153,37 +153,59 @@ class RtdbDeviceRepository(
             db.getReference(RtdbPaths.deviceGatewayStatePath(homeId, deviceId))
         }
     ) { snapshot ->
+        parseStateSnapshot(snapshot, deviceId, "gateway")
+    }
+
+    override fun observeDeviceState(
+        expectedUid: String,
+        homeId: String,
+        deviceId: String
+    ): Flow<CloudResult<GatewayStateSnapshot?>> = observeDeviceQuery(
+        expectedUid = expectedUid,
+        homeId = homeId,
+        deviceId = deviceId,
+        queryProvider = { db ->
+            db.getReference(RtdbPaths.deviceDirectStatePath(homeId, deviceId))
+        }
+    ) { snapshot ->
+        parseStateSnapshot(snapshot, deviceId, "device")
+    }
+
+    private fun parseStateSnapshot(
+        snapshot: DataSnapshot,
+        deviceId: String,
+        label: String
+    ): CloudResult<GatewayStateSnapshot?> {
         if (!snapshot.exists()) {
-            CloudResult.Ok(null)
+            return CloudResult.Ok(null)
+        }
+        val valuesNode = snapshot.child("values")
+        val parsed = parseGatewayStateValues(
+            rawOnline = snapshot.child("online").value,
+            rawReportedBy = snapshot.child("reportedBy").value,
+            rawReceivedAt = snapshot.child("receivedAt").value,
+            rawDeviceTs = snapshot.child("deviceTs").value,
+            rawTemp = valuesNode.child("temp").value,
+            rawHum = valuesNode.child("hum").value,
+            rawMotion = valuesNode.child("motion").value,
+            rawLight = valuesNode.child("light").value,
+            rawDoor = valuesNode.child("door").value,
+            rawAlarm = valuesNode.child("alarm").value,
+            rawMonitoring = valuesNode.child("monitoring").value,
+            rawMode = valuesNode.child("mode").value,
+            rawSmokePpm = valuesNode.child("smokePpm").value,
+            rawSmokeAlert = valuesNode.child("smokeAlert").value,
+            rawWindow = valuesNode.child("window").value,
+            rawFan = valuesNode.child("fan").value,
+            rawLongSensors = valuesNode.child("longSensors").value
+        )
+        return if (parsed != null) {
+            CloudResult.Ok(parsed)
         } else {
-            val valuesNode = snapshot.child("values")
-            val parsed = parseGatewayStateValues(
-                rawOnline = snapshot.child("online").value,
-                rawReportedBy = snapshot.child("reportedBy").value,
-                rawReceivedAt = snapshot.child("receivedAt").value,
-                rawDeviceTs = snapshot.child("deviceTs").value,
-                rawTemp = valuesNode.child("temp").value,
-                rawHum = valuesNode.child("hum").value,
-                rawMotion = valuesNode.child("motion").value,
-                rawLight = valuesNode.child("light").value,
-                rawDoor = valuesNode.child("door").value,
-                rawAlarm = valuesNode.child("alarm").value,
-                rawMonitoring = valuesNode.child("monitoring").value,
-                rawMode = valuesNode.child("mode").value,
-                rawSmokePpm = valuesNode.child("smokePpm").value,
-                rawSmokeAlert = valuesNode.child("smokeAlert").value,
-                rawWindow = valuesNode.child("window").value,
-                rawFan = valuesNode.child("fan").value,
-                rawLongSensors = valuesNode.child("longSensors").value
+            CloudResult.Err(
+                CloudError.InvalidData,
+                "Malformed $label state snapshot for $deviceId."
             )
-            if (parsed != null) {
-                CloudResult.Ok(parsed)
-            } else {
-                CloudResult.Err(
-                    CloudError.InvalidData,
-                    "Malformed gateway state snapshot for $deviceId."
-                )
-            }
         }
     }
 
@@ -471,17 +493,81 @@ class RtdbDeviceRepository(
         )
     }
 
+    override suspend fun sendCommand(
+        expectedUid: String,
+        homeId: String,
+        deviceId: String,
+        cmdId: String,
+        payload: Map<String, Any>
+    ): CloudResult<CreateOnlyWriteOutcome> {
+        val ctx = when (val auth = requireAuthorizedContext(expectedUid)) {
+            is CloudResult.Ok -> auth.data
+            is CloudResult.Err -> return auth
+            CloudResult.Unavailable -> return CloudResult.Unavailable
+        }
+        if (!RtdbPaths.isValidEntityId(homeId) ||
+            !RtdbPaths.isValidEntityId(deviceId) ||
+            !RtdbPaths.isValidEntityId(cmdId)
+        ) {
+            return CloudResult.Err(CloudError.InvalidData, "Invalid command path identifiers.")
+        }
+        return writeCreateOnly(
+            ctx = ctx,
+            expectedUid = expectedUid,
+            path = RtdbPaths.deviceCommandPath(homeId, deviceId, cmdId),
+            payload = payload,
+            timestampKey = "createdAt"
+        )
+    }
+
+    override fun observeAck(
+        expectedUid: String,
+        homeId: String,
+        deviceId: String,
+        cmdId: String
+    ): Flow<CloudResult<CloudCommandAck?>> = observeDeviceQuery(
+        expectedUid = expectedUid,
+        homeId = homeId,
+        deviceId = deviceId,
+        extraValidation = { if (!RtdbPaths.isValidEntityId(cmdId)) "Invalid cmdId." else null },
+        queryProvider = { db ->
+            db.getReference(RtdbPaths.deviceAckPath(homeId, deviceId, cmdId))
+        }
+    ) { snapshot ->
+        if (!snapshot.exists()) {
+            CloudResult.Ok(null)
+        } else {
+            val parsed = parseAckValues(
+                expectedCmdId = cmdId,
+                rawCmdId = snapshot.child("cmdId").value,
+                rawResult = snapshot.child("result").value,
+                rawReportedBy = snapshot.child("reportedBy").value,
+                rawReceivedAt = snapshot.child("receivedAt").value,
+                rawDeviceTs = snapshot.child("deviceTs").value
+            )
+            if (parsed != null) {
+                CloudResult.Ok(parsed)
+            } else {
+                CloudResult.Err(
+                    CloudError.InvalidData,
+                    "Malformed ack snapshot for $cmdId."
+                )
+            }
+        }
+    }
+
     private suspend fun writeCreateOnly(
         ctx: AuthorizedContext,
         expectedUid: String,
         path: String,
-        payload: Map<String, Any>
+        payload: Map<String, Any>,
+        timestampKey: String = "receivedAt"
     ): CloudResult<CreateOnlyWriteOutcome> {
         if (payload.isEmpty() || containsForbiddenSecretKey(payload)) {
             return CloudResult.Err(CloudError.InvalidData, "Invalid create-only payload.")
         }
 
-        val finalPayload = withServerTimestamp(payload, "receivedAt")
+        val finalPayload = withServerTimestamp(payload, timestampKey)
         val ref = ctx.db.getReference(path)
         val writeError = runTimedWrite {
             ref.setValue(finalPayload).await()
@@ -620,6 +706,7 @@ class RtdbDeviceRepository(
         expectedUid: String,
         homeId: String,
         deviceId: String,
+        extraValidation: (() -> String?)? = null,
         queryProvider: (FirebaseDatabase) -> Query,
         parser: (DataSnapshot) -> CloudResult<T>
     ): Flow<CloudResult<T>> = callbackFlow {
@@ -638,6 +725,11 @@ class RtdbDeviceRepository(
         }
         if (!RtdbPaths.isValidEntityId(homeId) || !RtdbPaths.isValidEntityId(deviceId)) {
             trySend(CloudResult.Err(CloudError.InvalidData, "Invalid homeId or deviceId."))
+            close()
+            return@callbackFlow
+        }
+        extraValidation?.invoke()?.let { validationError ->
+            trySend(CloudResult.Err(CloudError.InvalidData, validationError))
             close()
             return@callbackFlow
         }
@@ -691,7 +783,10 @@ class RtdbDeviceRepository(
     private fun containsForbiddenSecretKey(map: Map<*, *>): Boolean {
         for ((k, v) in map) {
             val keyStr = k as? String ?: continue
-            if (keyStr.equals(FORBIDDEN_SECRET_KEY, ignoreCase = true)) {
+            if (keyStr.contains(FORBIDDEN_SECRET_KEY, ignoreCase = true)) {
+                return true
+            }
+            if (v is String && v.contains(FORBIDDEN_SECRET_KEY, ignoreCase = true)) {
                 return true
             }
             if (v is Map<*, *> && containsForbiddenSecretKey(v)) {
@@ -962,5 +1057,28 @@ class RtdbDeviceRepository(
                     .thenByDescending { it.id }
             )
             .take(limit.coerceIn(1, MAX_OBSERVE_EVENTS_LIMIT))
+
+        internal fun parseAckValues(
+            expectedCmdId: String?,
+            rawCmdId: Any?,
+            rawResult: Any?,
+            rawReportedBy: Any?,
+            rawReceivedAt: Any?,
+            rawDeviceTs: Any? = null
+        ): CloudCommandAck? {
+            val cmdId = safeString(rawCmdId)?.takeIf { RtdbPaths.isValidEntityId(it) } ?: return null
+            if (expectedCmdId != null && cmdId != expectedCmdId) return null
+            val result = CloudAckResult.fromWire(safeString(rawResult)) ?: return null
+            val reportedBy = safeString(rawReportedBy)?.takeIf { it.isNotBlank() } ?: return null
+            val receivedAt = safeLong(rawReceivedAt)?.takeIf { it > 0L } ?: return null
+            val deviceTs = safeLong(rawDeviceTs)?.takeIf { it > 0L }
+            return CloudCommandAck(
+                cmdId = cmdId,
+                result = result,
+                reportedBy = reportedBy,
+                receivedAt = receivedAt,
+                deviceTs = deviceTs
+            )
+        }
     }
 }

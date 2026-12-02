@@ -65,12 +65,18 @@ fun SmokeVentilationCard(
     onWindow: (Boolean) -> Unit,
     onFan: (Boolean) -> Unit,
     onSmokeConfig: (Boolean, Int, Boolean) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    canControl: Boolean = state.esp32Online
 ) {
     val h = state.hardware
     val hasHardware = h?.hasMq2 == true || h?.hasWindow == true || h?.hasFan == true
-    val hazard = state.smokeHazardActive
-    val safetyLocked = state.ventilationSafetyLocked
+    val connected = state.esp32Online || canControl
+    val hazard = if (state.esp32Online) {
+        state.smokeHazardActive
+    } else {
+        canControl && (h?.smokeAlert == true || (h?.smokePpm != null && h.smokePpm >= state.smokeLimit))
+    }
+    val safetyLocked = hazard && state.effectiveSmokeAuto
     var showConfig by rememberSaveable { mutableStateOf(false) }
 
     WhiteCard(modifier.fillMaxWidth().testTag("smoke-ventilation-card")) {
@@ -82,12 +88,12 @@ fun SmokeVentilationCard(
                 icon = if (hazard) Icons.Default.WarningAmber else Icons.Default.Air,
                 tint = when {
                     hazard -> RedAlert
-                    hasHardware && state.esp32Online -> Blue600
+                    hasHardware && connected -> Blue600
                     else -> TextGray
                 },
                 bg = when {
                     hazard -> RedSoft
-                    hasHardware && state.esp32Online -> Blue50
+                    hasHardware && connected -> Blue50
                     else -> OffGray
                 }
             )
@@ -105,7 +111,7 @@ fun SmokeVentilationCard(
                     )
                 } else {
                     val ppmText = h?.smokePpm?.let { "$it ppm" }
-                        ?: if (!state.esp32Online) "Mất kết nối" else "Đang làm nóng cảm biến"
+                        ?: if (!connected) "Mất kết nối" else "Đang làm nóng cảm biến"
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -117,7 +123,7 @@ fun SmokeVentilationCard(
                             fontWeight = FontWeight.SemiBold,
                             color = when {
                                 hazard -> RedAlert
-                                !state.esp32Online -> TextGray
+                                !connected -> TextGray
                                 h?.smokePpm != null -> GreenOk
                                 else -> TextGray
                             }
@@ -126,7 +132,7 @@ fun SmokeVentilationCard(
                             StatusPill("Cảnh báo khói!", RedAlert, RedSoft)
                         }
                     }
-                    if (!state.esp32Online && h?.smokePpm != null) {
+                    if (!connected && h?.smokePpm != null) {
                         Text(
                             text = "Mất kết nối · số đo lần cuối",
                             style = MaterialTheme.typography.bodySmall,
@@ -186,8 +192,10 @@ fun SmokeVentilationCard(
                 }
             }
 
-            val baseReady = state.esp32Online && !state.ventilationBusy && !state.modeBusy
-            val manualPermitted = state.mode != HomeMode.AWAY && state.security?.protecting != true
+            val baseReady = connected && !state.ventilationBusy && !state.modeBusy && !state.alarmSettingsBusy
+            val lanConfigReady = state.esp32Online && !state.ventilationBusy && !state.modeBusy && !state.alarmSettingsBusy
+            val manualPermitted = state.mode != HomeMode.AWAY &&
+                (if (state.esp32Online) state.security?.protecting != true else !state.monitoring)
 
             if (h?.hasWindow == true) {
                 HorizontalDivider(Modifier.padding(vertical = 10.dp), color = Outline)
@@ -281,7 +289,7 @@ fun SmokeVentilationCard(
                 SmartSwitch(
                     checked = state.effectiveSmokeAuto,
                     onChange = { onSmokeConfig(state.smokeAlertsEnabled, state.smokeLimit, it) },
-                    enabled = baseReady,
+                    enabled = lanConfigReady,
                     label = "Tự mở cửa sổ & quạt khi có khói"
                 )
             }
@@ -309,7 +317,7 @@ fun SmokeVentilationCard(
 
             TextButton(
                 onClick = { showConfig = true },
-                enabled = baseReady,
+                enabled = lanConfigReady,
                 modifier = Modifier.padding(top = 4.dp).heightIn(min = 48.dp)
             ) {
                 Icon(Icons.Default.Tune, null, modifier = Modifier.size(18.dp))

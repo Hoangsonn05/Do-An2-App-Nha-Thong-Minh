@@ -48,9 +48,14 @@ fun AppRoot(vm: SmartHomeViewModel = viewModel(), pendingAlert: String? = null,
     val nav = rememberNavController()
     val state by vm.state.collectAsState()
     val loggedIn by vm.loggedIn.collectAsState()
+    val cloudControlReady by vm.cloudControlReady.collectAsState()
+    val cloudSnapshot by vm.cloudSnapshot.collectAsState()
     val context = LocalContext.current
     val activity = context as ComponentActivity
-    val owner = rememberOwnerConfirmation(state.deviceKey, state.esp32Online && state.hardware?.authRequired == false) { action ->
+    val owner = rememberOwnerConfirmation(
+        state.deviceKey,
+        (state.esp32Online && state.hardware?.authRequired == false) || (!state.esp32Online && cloudControlReady)
+    ) { action ->
         when(action) {
             "DOOR" -> vm.setDevice(com.example.smarthomeai.data.DeviceType.DOOR,true)
             "HOME" -> vm.setMode(com.example.smarthomeai.data.HomeMode.HOME)
@@ -80,10 +85,16 @@ fun AppRoot(vm: SmartHomeViewModel = viewModel(), pendingAlert: String? = null,
                 { done -> vm.loginWithGoogle(activity,done) },
                 { nav.navigate("home") { popUpTo("login") { inclusive = true } } })
         }
-        composable("home") { HomeScreen(state, {type,on ->
-            if(type == com.example.smarthomeai.data.DeviceType.DOOR && on) owner("DOOR") else vm.setDevice(type,on)
-        }, { mode -> if(state.security?.protecting == true) owner(mode.name) else vm.setMode(mode) }, vm::refresh, ::go,vm::setClothesline,vm::setRainRetraction,
-            onWindow = vm::setWindow, onFan = vm::setFan, onSmokeConfig = vm::setSmokeConfig) }
+        composable("home") {
+            val cloudEffective = cloudSnapshot?.effectiveState
+            val cloudProtecting = !state.esp32Online &&
+                (cloudEffective?.monitoring == true || cloudEffective?.mode == com.example.smarthomeai.data.HomeMode.AWAY)
+            val isProtecting = state.security?.protecting == true || cloudProtecting
+            HomeScreen(state, {type,on ->
+                if(type == com.example.smarthomeai.data.DeviceType.DOOR && on) owner("DOOR") else vm.setDevice(type,on)
+            }, { mode -> if(isProtecting) owner(mode.name) else vm.setMode(mode) }, vm::refresh, ::go,vm::setClothesline,vm::setRainRetraction,
+                onWindow = vm::setWindow, onFan = vm::setFan, onSmokeConfig = vm::setSmokeConfig)
+        }
         composable("env") { EnvironmentScreen(state,vm::refresh,::go,vm::setEnvironmentAlerts,{ nav.popBackStack() }, onSmokeConfig = vm::setSmokeConfig) }
         composable("system") { SystemScreen(state,vm.firebaseConfigured,vm::refresh,{ nav.popBackStack() },::go) }
         composable("camera") { CameraScreen(state,vm::onFaceRecognized,{ go("register") },::go,vm::openDoorForFace,vm::verifyLiveFace) }

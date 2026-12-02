@@ -62,6 +62,13 @@ fun dataSourceLabel(source: DataSource): String = when (source) {
     DataSource.NONE -> "Chưa có dữ liệu nguồn"
 }
 
+fun dataSourceLabel(resolved: ResolvedDataSource): String =
+    if (resolved.source == DataSource.CLOUD && resolved.canRemoteControl) {
+        "Nguồn: Cloud (điều khiển từ xa)"
+    } else {
+        dataSourceLabel(resolved.source)
+    }
+
 fun gatewaySyncPhaseLabel(state: GatewaySyncUiState): String = when (state.phase) {
     GatewaySyncPhase.IDLE -> ""
     GatewaySyncPhase.WAITING_HOME -> "Chờ chọn nhà Cloud để đồng bộ"
@@ -128,29 +135,29 @@ fun cloudEventTitle(type: String): String = when (type) {
 }
 
 internal fun CloudDeviceSnapshot.effectiveTemp(): Int? {
-    val gw = gatewayState
+    val state = effectiveState
     val tel = latestTelemetry
     return when {
-        gw != null && tel != null -> if (tel.receivedAt > gw.receivedAt) (tel.temp ?: gw.temp) else (gw.temp ?: tel.temp)
-        else -> gw?.temp ?: tel?.temp
+        state != null && tel != null -> if (tel.receivedAt > state.receivedAt) (tel.temp ?: state.temp) else (state.temp ?: tel.temp)
+        else -> state?.temp ?: tel?.temp
     }
 }
 
 internal fun CloudDeviceSnapshot.effectiveHum(): Int? {
-    val gw = gatewayState
+    val state = effectiveState
     val tel = latestTelemetry
     return when {
-        gw != null && tel != null -> if (tel.receivedAt > gw.receivedAt) (tel.hum ?: gw.hum) else (gw.hum ?: tel.hum)
-        else -> gw?.hum ?: tel?.hum
+        state != null && tel != null -> if (tel.receivedAt > state.receivedAt) (tel.hum ?: state.hum) else (state.hum ?: tel.hum)
+        else -> state?.hum ?: tel?.hum
     }
 }
 
 internal fun CloudDeviceSnapshot.effectiveSmokePpm(): Int? {
-    val gw = gatewayState
+    val state = effectiveState
     val tel = latestTelemetry
     return when {
-        gw != null && tel != null -> if (tel.receivedAt > gw.receivedAt) (tel.smokePpm ?: gw.smokePpm) else (gw.smokePpm ?: tel.smokePpm)
-        else -> gw?.smokePpm ?: tel?.smokePpm
+        state != null && tel != null -> if (tel.receivedAt > state.receivedAt) (tel.smokePpm ?: state.smokePpm) else (state.smokePpm ?: tel.smokePpm)
+        else -> state?.smokePpm ?: tel?.smokePpm
     }
 }
 
@@ -173,7 +180,7 @@ fun DataSourceStatusRow(
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             StatusPill(
-                text = dataSourceLabel(resolved.source),
+                text = dataSourceLabel(resolved),
                 color = pillColor,
                 background = pillBg
             )
@@ -306,11 +313,15 @@ fun CloudReadOnlySummaryCard(
     resolved: ResolvedDataSource,
     modifier: Modifier = Modifier
 ) {
-    val gw = snapshot.gatewayState
-    val gatewayStatusText = when (gw?.online) {
-        true -> "Gateway: Trực tuyến (online)"
-        false -> "Gateway: Ngoại tuyến (offline)"
-        null -> "Gateway: Chưa rõ trạng thái"
+    val st = snapshot.effectiveState
+    val statusText = if (resolved.canRemoteControl && snapshot.deviceState != null) {
+        "ESP32: Trực tuyến (Cloud)"
+    } else {
+        when (snapshot.gatewayState?.online) {
+            true -> "Gateway: Trực tuyến (online)"
+            false -> "Gateway: Ngoại tuyến (offline)"
+            null -> "Gateway: Chưa rõ trạng thái"
+        }
     }
     val recentEvents = snapshot.recentEvents.take(3)
 
@@ -328,14 +339,18 @@ fun CloudReadOnlySummaryCard(
             )
             Column(Modifier.weight(1f)) {
                 Text(
-                    text = "Trạng thái từ xa qua Cloud (chỉ đọc)",
+                    text = if (resolved.canRemoteControl) {
+                        "Trạng thái trực tiếp từ ESP32 (Cloud)"
+                    } else {
+                        "Trạng thái từ xa qua Cloud (chỉ đọc)"
+                    },
                     style = MaterialTheme.typography.titleMedium,
                     color = TextDark
                 )
                 Text(
-                    text = gatewayStatusText,
+                    text = statusText,
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (gw?.online == false || resolved.isStale) OrangeWarn else TextGray
+                    color = if ((!resolved.canRemoteControl && snapshot.gatewayState?.online == false) || resolved.isStale) OrangeWarn else TextGray
                 )
             }
         }
@@ -346,7 +361,7 @@ fun CloudReadOnlySummaryCard(
         ) {
             CloudStateMetric(
                 label = "Đèn",
-                value = when (gw?.light) {
+                value = when (st?.light) {
                     true -> "Đang bật"
                     false -> "Đang tắt"
                     null -> "—"
@@ -355,7 +370,7 @@ fun CloudReadOnlySummaryCard(
             )
             CloudStateMetric(
                 label = "Cửa",
-                value = when (gw?.door) {
+                value = when (st?.door) {
                     true -> "Đang mở"
                     false -> "Đã đóng"
                     null -> "—"
@@ -370,7 +385,7 @@ fun CloudReadOnlySummaryCard(
         ) {
             CloudStateMetric(
                 label = "Còi",
-                value = when (gw?.alarm) {
+                value = when (st?.alarm) {
                     true -> "Đang kêu"
                     false -> "Bình thường"
                     null -> "—"
@@ -380,8 +395,8 @@ fun CloudReadOnlySummaryCard(
             CloudStateMetric(
                 label = "Chế độ",
                 value = buildString {
-                    append(gw?.mode?.label ?: "—")
-                    if (gw?.monitoring == true) {
+                    append(st?.mode?.label ?: "—")
+                    if (st?.monitoring == true) {
                         append(" · Đang giám sát")
                     }
                 },
@@ -400,7 +415,7 @@ fun CloudReadOnlySummaryCard(
             )
             CloudStateMetric(
                 label = "Cửa sổ",
-                value = when (gw?.window) {
+                value = when (st?.window) {
                     true -> "Đang mở"
                     false -> "Đã đóng"
                     null -> "—"
@@ -409,7 +424,7 @@ fun CloudReadOnlySummaryCard(
             )
             CloudStateMetric(
                 label = "Quạt",
-                value = when (gw?.fan) {
+                value = when (st?.fan) {
                     true -> "Đang bật"
                     false -> "Đang tắt"
                     null -> "—"
@@ -451,7 +466,11 @@ fun CloudReadOnlySummaryCard(
         }
 
         Text(
-            text = "Điều khiển phần cứng qua LAN đang khóa khi ngoài mạng nội bộ.",
+            text = if (resolved.canRemoteControl) {
+                "Điều khiển từ xa qua Cloud đang mở; một số thiết lập nâng cao cần cùng mạng LAN."
+            } else {
+                "Điều khiển phần cứng qua LAN đang khóa khi ngoài mạng nội bộ."
+            },
             style = MaterialTheme.typography.bodySmall,
             color = TextGray,
             modifier = Modifier.padding(top = 10.dp)

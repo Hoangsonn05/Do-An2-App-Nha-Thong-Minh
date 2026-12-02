@@ -149,27 +149,58 @@ fun ConnectionCard(state: SmartHomeState, onRefresh: () -> Unit, onSetup: (() ->
 }
 
 @Composable
-fun DeviceControlRow(state: SmartHomeState, type: DeviceType, onSet: (DeviceType, Boolean) -> Unit) {
+fun DeviceControlRow(
+    state: SmartHomeState,
+    type: DeviceType,
+    onSet: (DeviceType, Boolean) -> Unit,
+    canControl: Boolean = state.esp32Online
+) {
     val on = state.deviceOn(type)
     val command = state.commands[type]
     val busy = command?.phase == CommandPhase.SENDING
+    val hasStatus = state.lastSeen != 0L || canControl
+    val protecting = if (state.esp32Online) state.security?.protecting == true else state.monitoring
     val icon = when(type) { DeviceType.LIGHT -> Icons.Default.Lightbulb; DeviceType.DOOR -> Icons.Default.MeetingRoom; DeviceType.ALARM -> if(state.hardware?.hasBuzzer == false) Icons.Default.WarningAmber else Icons.Default.NotificationsActive }
     Column {
         Row(Modifier.fillMaxWidth().heightIn(min = 62.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconBadge(icon, if(on && state.lastSeen != 0L) Blue600 else TextGray, if(on && state.lastSeen != 0L) Blue50 else OffGray, 36.dp)
+            IconBadge(icon, if(on && hasStatus) Blue600 else TextGray, if(on && hasStatus) Blue50 else OffGray, 36.dp)
             Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
                 Text(state.deviceLabel(type), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                val status = when { state.lastSeen == 0L -> "Chưa có trạng thái"; !state.esp32Online -> "Lần cuối: ${if(on) "bật / mở" else "tắt / đóng"}";
-                    type == DeviceType.DOOR -> if(on) "Servo: vị trí mở" else "Servo: vị trí đóng"; else -> if(on) "Đang bật" else "Đang tắt" }
+                val status = when {
+                    !hasStatus -> "Chưa có trạng thái"
+                    !canControl -> "Lần cuối: ${if(on) "bật / mở" else "tắt / đóng"}"
+                    type == DeviceType.DOOR -> if(on) {
+                        if (state.esp32Online) "Servo: vị trí mở" else "Đang mở (Cloud)"
+                    } else {
+                        if (state.esp32Online) "Servo: vị trí đóng" else "Đã đóng (Cloud)"
+                    }
+                    else -> if(on) {
+                        if (state.esp32Online) "Đang bật" else "Đang bật (Cloud)"
+                    } else {
+                        if (state.esp32Online) "Đang tắt" else "Đang tắt (Cloud)"
+                    }
+                }
                 Text(if(busy) "Đang chờ xác nhận…" else status, style = MaterialTheme.typography.bodySmall, color = TextGray)
             }
-            SmartSwitch(on, { onSet(type, it) }, state.esp32Online && state.mode != HomeMode.AWAY && state.security?.protecting != true && !busy && !state.modeBusy && !state.ruleBusy, state.deviceLabel(type))
+            SmartSwitch(
+                on,
+                { onSet(type, it) },
+                canControl && state.mode != HomeMode.AWAY && !protecting && !busy && !state.modeBusy && !state.ruleBusy && !state.alarmSettingsBusy,
+                state.deviceLabel(type)
+            )
         }
         if(type == DeviceType.LIGHT && state.esp32Online && on && state.security?.lightReason in setOf("sleep_motion","night_motion")) {
             Text("Đèn tự bật vì chuyển động; tự tắt sau ${state.security?.holdSeconds}s yên tĩnh.",style=MaterialTheme.typography.bodySmall,color=Blue600)
         }
         if(busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-        if(command?.phase == CommandPhase.ERROR) Text(command.message, style = MaterialTheme.typography.bodySmall, color = RedAlert, modifier = Modifier.padding(bottom = 8.dp))
+        if(command?.phase == CommandPhase.ERROR || (!state.esp32Online && command?.phase == CommandPhase.SUCCESS)) {
+            Text(
+                command.message,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (command.phase == CommandPhase.ERROR) RedAlert else TextGray,
+                modifier = Modifier.padding(bottom = 8.dp)
+            )
+        }
     }
 }
 

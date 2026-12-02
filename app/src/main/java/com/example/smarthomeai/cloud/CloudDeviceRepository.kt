@@ -78,4 +78,25 @@ interface CloudDeviceRepository {
         eventId: String,
         payload: Map<String, Any>
     ): CloudResult<CreateOnlyWriteOutcome>
+
+    fun observeDeviceState(
+        expectedUid: String,
+        homeId: String,
+        deviceId: String
+    ): Flow<CloudResult<GatewayStateSnapshot?>>
+
+    suspend fun sendCommand(
+        expectedUid: String,
+        homeId: String,
+        deviceId: String,
+        cmdId: String,
+        payload: Map<String, Any>
+    ): CloudResult<CreateOnlyWriteOutcome>
+
+    fun observeAck(
+        expectedUid: String,
+        homeId: String,
+        deviceId: String,
+        cmdId: String
+    ): Flow<CloudResult<CloudCommandAck?>>
 }

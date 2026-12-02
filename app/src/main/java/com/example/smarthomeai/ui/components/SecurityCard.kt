@@ -47,9 +47,14 @@ fun SafetyNotice(state: SmartHomeState, onAcknowledge: () -> Unit) {
 }
 
 @Composable
-fun SecurityCard(state: SmartHomeState, onMode: (HomeMode) -> Unit) {
+fun SecurityCard(
+    state: SmartHomeState,
+    onMode: (HomeMode) -> Unit,
+    canControl: Boolean = state.esp32Online
+) {
     val security = state.security
-    val canChange = state.esp32Online && security != null && !state.modeBusy &&
+    val cloudOnlyControl = !state.esp32Online && canControl
+    val canChange = canControl && (cloudOnlyControl || security != null) && !state.modeBusy &&
         !state.ruleBusy && !state.alarmSettingsBusy && state.commands.values.none { it.phase == CommandPhase.SENDING }
     WhiteCard(Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -57,14 +62,20 @@ fun SecurityCard(state: SmartHomeState, onMode: (HomeMode) -> Unit) {
                 FilterChip(
                     selected = state.mode == mode,
                     onClick = { if (state.mode != mode) onMode(mode) },
-                    enabled = canChange && (mode == HomeMode.HOME || security?.demoModes == true),
+                    enabled = canChange && (cloudOnlyControl || mode == HomeMode.HOME || security?.demoModes == true),
                     label = { Text(mode.label, Modifier.fillMaxWidth(), textAlign = androidx.compose.ui.text.style.TextAlign.Center) },
                     modifier = Modifier.weight(1f)
                 )
             }
         }
         val status = when {
-            !state.esp32Online -> "Mất kết nối · Chế độ lần cuối: ${state.mode.label}"
+            !state.esp32Online && !canControl -> "Mất kết nối · Chế độ lần cuối: ${state.mode.label}"
+            cloudOnlyControl -> when {
+                state.modeBusy -> "Đang áp dụng chế độ qua Cloud…"
+                state.monitoring -> "Đang bảo vệ (Cloud) · Đang giám sát"
+                state.mode == HomeMode.AWAY -> "Chế độ Ra ngoài (Cloud)"
+                else -> "Điều khiển qua Cloud · ${state.mode.label}"
+            }
             security?.demoModes != true -> "Nạp firmware bản demo để dùng hai chế độ."
             state.modeBusy -> "Đang áp dụng chế độ…"
             security.exitBlocked -> if (state.hardware?.distanceCm == null && state.hardware?.obstacle != true)
@@ -75,7 +86,7 @@ fun SecurityCard(state: SmartHomeState, onMode: (HomeMode) -> Unit) {
             else -> "Điều khiển bình thường · Còi 3 giây khi có chuyển động"
         }
         Text(status, style = MaterialTheme.typography.bodyMedium,
-            color = if (security?.exitBlocked == true || security?.needsAttention == true) OrangeWarn else TextGray)
+            color = if (state.esp32Online && (security?.exitBlocked == true || security?.needsAttention == true)) OrangeWarn else TextGray)
         if ((security?.warmup ?: 0) > 0 && state.esp32Online) {
             Text("Cảm biến chuyển động đang ổn định.", style = MaterialTheme.typography.bodySmall, color = TextGray)
         }

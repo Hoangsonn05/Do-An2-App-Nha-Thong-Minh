@@ -179,4 +179,36 @@ object RtdbPaths {
         val validEventId = requireValidGatewayEventId(eventId)
         return "homes/$validHomeId/deviceData/$validDeviceId/events/$validEventId"
     }
+
+    fun deviceDirectStatePath(homeId: String, deviceId: String): String {
+        val validHomeId = requireValidEntityId(homeId, "homeId")
+        val validDeviceId = requireValidEntityId(deviceId, "deviceId")
+        return "homes/$validHomeId/deviceData/$validDeviceId/state/device"
+    }
+
+    fun deviceCommandsPath(homeId: String, deviceId: String): String {
+        val validHomeId = requireValidEntityId(homeId, "homeId")
+        val validDeviceId = requireValidEntityId(deviceId, "deviceId")
+        return "homes/$validHomeId/deviceData/$validDeviceId/commands"
+    }
+
+    fun deviceCommandPath(homeId: String, deviceId: String, cmdId: String): String {
+        val validHomeId = requireValidEntityId(homeId, "homeId")
+        val validDeviceId = requireValidEntityId(deviceId, "deviceId")
+        val validCmdId = requireValidEntityId(cmdId, "cmdId")
+        return "homes/$validHomeId/deviceData/$validDeviceId/commands/$validCmdId"
+    }
+
+    fun deviceAcksPath(homeId: String, deviceId: String): String {
+        val validHomeId = requireValidEntityId(homeId, "homeId")
+        val validDeviceId = requireValidEntityId(deviceId, "deviceId")
+        return "homes/$validHomeId/deviceData/$validDeviceId/acks"
+    }
+
+    fun deviceAckPath(homeId: String, deviceId: String, cmdId: String): String {
+        val validHomeId = requireValidEntityId(homeId, "homeId")
+        val validDeviceId = requireValidEntityId(deviceId, "deviceId")
+        val validCmdId = requireValidEntityId(cmdId, "cmdId")
+        return "homes/$validHomeId/deviceData/$validDeviceId/acks/$validCmdId"
+    }
 }

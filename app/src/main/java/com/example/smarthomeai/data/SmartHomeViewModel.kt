@@ -6,6 +6,9 @@ import android.graphics.Bitmap
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.smarthomeai.cloud.CloudCommandCoordinator
+import com.example.smarthomeai.cloud.CloudCommandOutcome
+import com.example.smarthomeai.cloud.CloudCommandType
 import com.example.smarthomeai.cloud.CloudComponents
 import com.example.smarthomeai.cloud.CloudDeviceSnapshot
 import com.example.smarthomeai.cloud.CloudDeviceUiBridge
@@ -15,11 +18,15 @@ import com.example.smarthomeai.cloud.CloudFoundationFactory
 import com.example.smarthomeai.cloud.CloudGatewaySync
 import com.example.smarthomeai.cloud.CloudHomeManager
 import com.example.smarthomeai.cloud.CloudSessionSyncEvaluator
+import com.example.smarthomeai.cloud.CloudStatus
 import com.example.smarthomeai.cloud.CloudUiBridgeRegistry
 import com.example.smarthomeai.cloud.CloudUiState
+import com.example.smarthomeai.cloud.DataSourceResolver
 import com.example.smarthomeai.cloud.GatewaySyncUiState
 import com.example.smarthomeai.cloud.toGatewayInput
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.isActive
@@ -27,6 +34,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
+import java.util.Collections
 
 class SmartHomeViewModel internal constructor(
     app: Application,
@@ -34,10 +42,21 @@ class SmartHomeViewModel internal constructor(
 ) : AndroidViewModel(app) {
     constructor(app: Application) : this(app, CloudFoundationFactory.create(app))
 
+    private data class CloudControlTarget(
+        val uid: String,
+        val homeId: String,
+        val deviceId: String,
+        val effectiveMode: HomeMode,
+        val monitoring: Boolean,
+        val smokeAlert: Boolean?,
+        val smokePpm: Int?
+    )
+
     private val storage = Storage(app)
     private val notifier = Notifier(app)
     private val auth = AuthRepository(app)
     private val network = Mutex()
+    private val cloudCommandMutex = Mutex()
     private val _state = MutableStateFlow(storage.load().copy(userEmail = auth.currentEmail))
     val state = _state.asStateFlow()
     private val _loggedIn = MutableStateFlow(auth.isSignedIn())
@@ -67,9 +86,13 @@ class SmartHomeViewModel internal constructor(
             cloudStateFlow = cloudManager.state,
             esp32OnlineFlow = esp32OnlineFlow,
             deviceRepository = deviceRepo,
+            debounceMs = CloudFallbackObserver.FAST_FALLBACK_DEBOUNCE_MS,
             workContext = Dispatchers.IO
         )
     }
+    private val cloudCommandCoordinator: CloudCommandCoordinator? =
+        cloudComponents.deviceRepository?.let { CloudCommandCoordinator(it) }
+    private val activeCloudCommandJobs = Collections.synchronizedSet(mutableSetOf<Job>())
     private val deviceUiBridge: CloudDeviceUiBridge? = if (gatewaySync != null || cloudFallbackObserver != null) {
         object : CloudDeviceUiBridge {
             override val gatewaySync: StateFlow<GatewaySyncUiState> =
@@ -90,6 +113,44 @@ class SmartHomeViewModel internal constructor(
     }
     val cloudSnapshot: StateFlow<CloudDeviceSnapshot?> =
         deviceUiBridge?.cloudSnapshot ?: MutableStateFlow<CloudDeviceSnapshot?>(null).asStateFlow()
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val cloudControlReady: StateFlow<Boolean> = combine(
+        _loggedIn,
+        esp32OnlineFlow,
+        cloudManager.state.map {
+            it.status == CloudStatus.READY &&
+                !it.currentUid.isNullOrBlank() &&
+                !it.selectedHomeId.isNullOrBlank()
+        }.distinctUntilChanged(),
+        cloudSnapshot
+    ) { isLoggedIn, esp32Online, cloudReady, snapshot ->
+        if (!isLoggedIn || esp32Online || !cloudReady || snapshot == null) null else snapshot
+    }.transformLatest { snapshot ->
+        if (snapshot == null) {
+            emit(false)
+            return@transformLatest
+        }
+        val now = System.currentTimeMillis()
+        val resolved = DataSourceResolver.resolve(
+            esp32Online = false,
+            localLastSeen = _state.value.lastSeen,
+            snapshot = snapshot,
+            nowMs = now
+        )
+        val deviceState = snapshot.deviceState
+        if (!resolved.canRemoteControl || deviceState == null) {
+            emit(false)
+            return@transformLatest
+        }
+        emit(true)
+        val remainingMs = (deviceState.receivedAt + DataSourceResolver.DEVICE_CONTROL_FRESH_MS + 1L) - now
+        if (remainingMs > 0L) {
+            delay(remainingMs)
+        }
+        emit(false)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
     private val _reauthRequired = MutableStateFlow(false)
     val reauthRequired: StateFlow<Boolean> = _reauthRequired.asStateFlow()
     private var observedCloudUid: String? = null
@@ -127,6 +188,16 @@ class SmartHomeViewModel internal constructor(
                     if (!freshEmail.isNullOrBlank()) {
                         _state.update { it.copy(userEmail = freshEmail) }
                     }
+                }
+                if (!isLoggedIn || status != CloudStatus.READY) {
+                    cancelCloudCommandJobs()
+                }
+            }
+        }
+        viewModelScope.launch {
+            esp32OnlineFlow.collect { online ->
+                if (online) {
+                    cancelCloudCommandJobs()
                 }
             }
         }
@@ -169,7 +240,26 @@ class SmartHomeViewModel internal constructor(
         cloudManager.setReauthRequired(false)
         _state.update { it.copy(userEmail = email) }; _loggedIn.value = true; refresh()
     }
-    fun logout() { verifyLiveFace(null); observedCloudUid = null; _reauthRequired.value = false; cloudManager.onSignedOut(); auth.signOut(); _loggedIn.value = false; _state.update { it.copy(userEmail = null, esp32Online = false, commands = emptyMap(),faceDoorMessage=null) } }
+    fun logout() {
+        cancelCloudCommandJobs()
+        verifyLiveFace(null)
+        observedCloudUid = null
+        _reauthRequired.value = false
+        cloudManager.onSignedOut()
+        auth.signOut()
+        _loggedIn.value = false
+        _state.update {
+            it.copy(
+                userEmail = null,
+                esp32Online = false,
+                commands = emptyMap(),
+                modeBusy = false,
+                ventilationBusy = false,
+                clothesBusy = false,
+                faceDoorMessage = null
+            )
+        }
+    }
 
     fun selectCloudHome(homeId: String) = cloudManager.selectHome(homeId)
     fun createCloudHome(name: String) = cloudManager.createHome(name)
@@ -179,6 +269,7 @@ class SmartHomeViewModel internal constructor(
     fun dismissCloudFeedback() = cloudManager.dismissFeedback()
 
     override fun onCleared() {
+        cancelCloudCommandJobs()
         deviceUiBridge?.let { CloudDeviceUiBridgeRegistry.unregister(it) }
         cloudFallbackObserver?.clear()
         gatewaySync?.clear()
@@ -300,9 +391,79 @@ class SmartHomeViewModel internal constructor(
     }
     fun setDevice(type: DeviceType, on: Boolean) {
         val s = _state.value
-        if(!_loggedIn.value || !s.esp32Online || s.modeBusy || s.ruleBusy || s.alarmSettingsBusy || s.mode == HomeMode.AWAY || s.security?.protecting == true || s.commands[type]?.phase == CommandPhase.SENDING) return
-        _state.update { it.copy(commands=it.commands + (type to DeviceCommand(CommandPhase.SENDING,"Đang gửi lệnh…"))) }
-        viewModelScope.launch(Dispatchers.IO) { network.withLock { if(_loggedIn.value) commandLocked(type,on) } }
+        if (s.esp32Online) {
+            if(!_loggedIn.value || s.modeBusy || s.ruleBusy || s.alarmSettingsBusy || s.mode == HomeMode.AWAY || s.security?.protecting == true || s.commands[type]?.phase == CommandPhase.SENDING) return
+            _state.update { it.copy(commands=it.commands + (type to DeviceCommand(CommandPhase.SENDING,"Đang gửi lệnh…"))) }
+            viewModelScope.launch(Dispatchers.IO) { network.withLock { if(_loggedIn.value) commandLocked(type,on) } }
+            return
+        }
+
+        val target = activeCloudControlTarget() ?: return
+        if (s.modeBusy || s.ruleBusy || s.alarmSettingsBusy ||
+            target.effectiveMode == HomeMode.AWAY || target.monitoring ||
+            s.commands[type]?.phase == CommandPhase.SENDING
+        ) return
+
+        val cmdType = when (type) {
+            DeviceType.LIGHT -> CloudCommandType.LIGHT_SET
+            DeviceType.DOOR -> CloudCommandType.DOOR_SET
+            DeviceType.ALARM -> CloudCommandType.ALARM_SET
+        }
+        _state.update {
+            it.copy(commands = it.commands + (type to DeviceCommand(CommandPhase.SENDING, "Đang gửi lệnh qua Cloud…")))
+        }
+        launchCloudCommand {
+            cloudCommandMutex.withLock {
+                var resultApplied = false
+                try {
+                    if (!_loggedIn.value || _state.value.esp32Online) return@withLock
+                    val coordinator = cloudCommandCoordinator ?: return@withLock
+                    val outcome = coordinator.execute(
+                        uid = target.uid,
+                        homeId = target.homeId,
+                        deviceId = target.deviceId,
+                        type = cmdType,
+                        params = mapOf("on" to on)
+                    )
+                    val (ok, message) = formatCloudOutcome(outcome)
+                    val actionDesc = if (ok) {
+                        if (type == DeviceType.ALARM) {
+                            if (on) "Bật thử còi qua Cloud" else "Tắt còi qua Cloud"
+                        } else if (on) {
+                            "Bật / Mở (Cloud)"
+                        } else {
+                            "Tắt / Đóng (Cloud)"
+                        }
+                    } else {
+                        "Chưa xác nhận (Cloud)"
+                    }
+                    resultApplied = true
+                    _state.update { current ->
+                        current.copy(
+                            commands = current.commands + (
+                                type to DeviceCommand(
+                                    if (ok) CommandPhase.SUCCESS else CommandPhase.ERROR,
+                                    message
+                                )
+                            ),
+                            logs = (listOf(
+                                LogItem(type.key, "${current.deviceLabel(type)}: $actionDesc", nowString())
+                            ) + current.logs).take(200)
+                        )
+                    }
+                } finally {
+                    if (!resultApplied) {
+                        _state.update { current ->
+                            if (current.commands[type]?.phase == CommandPhase.SENDING) {
+                                current.copy(commands = current.commands - type)
+                            } else {
+                                current
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     private fun commandLocked(type: DeviceType, on: Boolean): Boolean {
         _state.update { it.copy(commands=it.commands + (type to DeviceCommand(CommandPhase.SENDING,"Đang chờ ESP32 xác nhận…"))) }
@@ -321,18 +482,61 @@ class SmartHomeViewModel internal constructor(
     }
     fun setMode(mode: HomeMode) {
         val s = _state.value
-        if(mode != HomeMode.HOME && s.security?.demoModes != true) {
-            _state.update {it.copy(modeMessage="Nạp firmware bản demo để dùng chế độ Ra ngoài.")};return
+        if (s.esp32Online) {
+            if(mode != HomeMode.HOME && s.security?.demoModes != true) {
+                _state.update {it.copy(modeMessage="Nạp firmware bản demo để dùng chế độ Ra ngoài.")};return
+            }
+            if(!_loggedIn.value || s.modeBusy || s.ruleBusy || s.alarmSettingsBusy || s.commands.values.any { it.phase == CommandPhase.SENDING }) return
+            if(s.security == null) {
+                _state.update { it.copy(modeMessage="Cần kết nối firmware ESP32 v3 để sử dụng chế độ tự động.") }; return
+            }
+            _state.update { it.copy(modeBusy=true,modeMessage="Đang áp dụng ${mode.label.lowercase()}…") }
+            viewModelScope.launch(Dispatchers.IO) {
+                network.withLock {
+                    try { if(_loggedIn.value) applyModeLocked(mode) }
+                    finally { _state.update { it.copy(modeBusy=false) } }
+                }
+            }
+            return
         }
-        if(!_loggedIn.value || s.modeBusy || s.ruleBusy || s.alarmSettingsBusy || s.commands.values.any { it.phase == CommandPhase.SENDING }) return
-        if(!s.esp32Online || s.security == null) {
-            _state.update { it.copy(modeMessage="Cần kết nối firmware ESP32 v3 để sử dụng chế độ tự động.") }; return
+
+        if (!_loggedIn.value || s.modeBusy || s.ruleBusy || s.alarmSettingsBusy || s.commands.values.any { it.phase == CommandPhase.SENDING }) return
+        val target = activeCloudControlTarget()
+        if (target == null) {
+            _state.update { it.copy(modeMessage = "Cần kết nối firmware ESP32 v3 để sử dụng chế độ tự động.") }
+            return
         }
-        _state.update { it.copy(modeBusy=true,modeMessage="Đang áp dụng ${mode.label.lowercase()}…") }
-        viewModelScope.launch(Dispatchers.IO) {
-            network.withLock {
-                try { if(_loggedIn.value) applyModeLocked(mode) }
-                finally { _state.update { it.copy(modeBusy=false) } }
+        if (mode != HomeMode.HOME && mode != HomeMode.AWAY) {
+            _state.update { it.copy(modeMessage = "Điều khiển Cloud chỉ hỗ trợ chế độ Ở nhà hoặc Ra ngoài.") }
+            return
+        }
+        _state.update { it.copy(modeBusy = true, modeMessage = "Đang áp dụng ${mode.label.lowercase()} qua Cloud…") }
+        launchCloudCommand {
+            cloudCommandMutex.withLock {
+                try {
+                    if (!_loggedIn.value || _state.value.esp32Online) return@withLock
+                    val coordinator = cloudCommandCoordinator ?: return@withLock
+                    val outcome = coordinator.execute(
+                        uid = target.uid,
+                        homeId = target.homeId,
+                        deviceId = target.deviceId,
+                        type = CloudCommandType.MODE_SET,
+                        params = mapOf("mode" to mode.name)
+                    )
+                    val (ok, message) = formatCloudOutcome(outcome)
+                    _state.update {
+                        it.copy(
+                            modeMessage = if (ok) "${mode.label}: $message" else message,
+                            logs = if (ok) {
+                                (listOf(LogItem("mode", "Chế độ ${mode.label} (Cloud)", nowString())) + it.logs).take(200)
+                            } else {
+                                it.logs
+                            }
+                        )
+                    }
+                } finally {
+                    _state.update { it.copy(modeBusy = false) }
+                }
             }
         }
     }
@@ -372,40 +576,81 @@ class SmartHomeViewModel internal constructor(
     fun setRainRetraction(enabled: Boolean) = updateClothesline(null,enabled)
     fun setWindow(open: Boolean) {
         val s = _state.value
-        if (!_loggedIn.value || !s.esp32Online || s.ventilationBusy || s.modeBusy || s.alarmSettingsBusy) return
-        when (val decision = smokeCoordinator.evaluateWindowCommand(s, open)) {
-            is ManualVentilationDecision.Rejected -> {
-                _state.update { it.copy(ventilationMessage = decision.reason) }
-                return
+        if (s.esp32Online) {
+            if (!_loggedIn.value || s.ventilationBusy || s.modeBusy || s.alarmSettingsBusy) return
+            when (val decision = smokeCoordinator.evaluateWindowCommand(s, open)) {
+                is ManualVentilationDecision.Rejected -> {
+                    _state.update { it.copy(ventilationMessage = decision.reason) }
+                    return
+                }
+                ManualVentilationDecision.Allowed -> Unit
             }
-            ManualVentilationDecision.Allowed -> Unit
-        }
-        _state.update { it.copy(ventilationBusy = true, ventilationMessage = "Đang chờ ESP32 xác nhận…") }
-        viewModelScope.launch(Dispatchers.IO) {
-            network.withLock {
-                try {
-                    if (!_loggedIn.value) return@withLock
-                    val current = _state.value
-                    when (val recheck = smokeCoordinator.evaluateWindowCommand(current, open)) {
-                        is ManualVentilationDecision.Rejected -> {
-                            _state.update { it.copy(ventilationMessage = recheck.reason) }
-                            return@withLock
+            _state.update { it.copy(ventilationBusy = true, ventilationMessage = "Đang chờ ESP32 xác nhận…") }
+            viewModelScope.launch(Dispatchers.IO) {
+                network.withLock {
+                    try {
+                        if (!_loggedIn.value) return@withLock
+                        val current = _state.value
+                        when (val recheck = smokeCoordinator.evaluateWindowCommand(current, open)) {
+                            is ManualVentilationDecision.Rejected -> {
+                                _state.update { it.copy(ventilationMessage = recheck.reason) }
+                                return@withLock
+                            }
+                            ManualVentilationDecision.Allowed -> Unit
                         }
-                        ManualVentilationDecision.Allowed -> Unit
+                        val accepted = Esp32Client.sendWindow(current.esp32Ip, open, current.deviceKey)
+                        val error = Esp32Client.lastError
+                        val hardware = refreshLocked()?.hardware
+                        val ok = accepted && hardware?.windowOpen == open
+                        val message = if (ok) {
+                            "ESP32 đã xác nhận ${if (open) "mở cửa sổ" else "đóng cửa sổ"}."
+                        } else {
+                            error ?: "Chưa xác nhận được trạng thái cửa sổ. Kiểm tra kết nối rồi thử lại."
+                        }
+                        _state.update {
+                            it.copy(
+                                ventilationMessage = message,
+                                logs = if (ok) (listOf(LogItem("smoke", if (open) "Đã mở cửa sổ" else "Đã đóng cửa sổ", nowString())) + it.logs).take(200) else it.logs
+                            )
+                        }
+                    } finally {
+                        _state.update { it.copy(ventilationBusy = false) }
                     }
-                    val accepted = Esp32Client.sendWindow(current.esp32Ip, open, current.deviceKey)
-                    val error = Esp32Client.lastError
-                    val hardware = refreshLocked()?.hardware
-                    val ok = accepted && hardware?.windowOpen == open
-                    val message = if (ok) {
-                        "ESP32 đã xác nhận ${if (open) "mở cửa sổ" else "đóng cửa sổ"}."
-                    } else {
-                        error ?: "Chưa xác nhận được trạng thái cửa sổ. Kiểm tra kết nối rồi thử lại."
-                    }
+                }
+            }
+            return
+        }
+
+        val target = activeCloudControlTarget() ?: return
+        if (s.ventilationBusy || s.modeBusy || s.alarmSettingsBusy) return
+        val limit = s.smokeLimit.coerceIn(MIN_SMOKE_LIMIT_PPM, MAX_SMOKE_LIMIT_PPM)
+        val smokeHazard = target.smokeAlert == true || (target.smokePpm != null && target.smokePpm >= limit)
+        if (!open && smokeHazard && s.smokeAutoVentilation) {
+            _state.update { it.copy(ventilationMessage = SmokeVentilationCoordinator.SAFETY_LOCK_MESSAGE) }
+            return
+        }
+        if (!smokeHazard && (target.effectiveMode == HomeMode.AWAY || target.monitoring)) {
+            _state.update { it.copy(ventilationMessage = SmokeVentilationCoordinator.AWAY_LOCK_MESSAGE) }
+            return
+        }
+        _state.update { it.copy(ventilationBusy = true, ventilationMessage = "Đang gửi lệnh qua Cloud…") }
+        launchCloudCommand {
+            cloudCommandMutex.withLock {
+                try {
+                    if (!_loggedIn.value || _state.value.esp32Online) return@withLock
+                    val coordinator = cloudCommandCoordinator ?: return@withLock
+                    val outcome = coordinator.execute(
+                        uid = target.uid,
+                        homeId = target.homeId,
+                        deviceId = target.deviceId,
+                        type = CloudCommandType.WINDOW_SET,
+                        params = mapOf("on" to open)
+                    )
+                    val (ok, message) = formatCloudOutcome(outcome)
                     _state.update {
                         it.copy(
-                            ventilationMessage = message,
-                            logs = if (ok) (listOf(LogItem("smoke", if (open) "Đã mở cửa sổ" else "Đã đóng cửa sổ", nowString())) + it.logs).take(200) else it.logs
+                            ventilationMessage = if (ok) "$message (${if (open) "mở cửa sổ" else "đóng cửa sổ"})." else message,
+                            logs = if (ok) (listOf(LogItem("smoke", if (open) "Đã mở cửa sổ (Cloud)" else "Đã đóng cửa sổ (Cloud)", nowString())) + it.logs).take(200) else it.logs
                         )
                     }
                 } finally {
@@ -416,40 +661,81 @@ class SmartHomeViewModel internal constructor(
     }
     fun setFan(on: Boolean) {
         val s = _state.value
-        if (!_loggedIn.value || !s.esp32Online || s.ventilationBusy || s.modeBusy || s.alarmSettingsBusy) return
-        when (val decision = smokeCoordinator.evaluateFanCommand(s, on)) {
-            is ManualVentilationDecision.Rejected -> {
-                _state.update { it.copy(ventilationMessage = decision.reason) }
-                return
+        if (s.esp32Online) {
+            if (!_loggedIn.value || s.ventilationBusy || s.modeBusy || s.alarmSettingsBusy) return
+            when (val decision = smokeCoordinator.evaluateFanCommand(s, on)) {
+                is ManualVentilationDecision.Rejected -> {
+                    _state.update { it.copy(ventilationMessage = decision.reason) }
+                    return
+                }
+                ManualVentilationDecision.Allowed -> Unit
             }
-            ManualVentilationDecision.Allowed -> Unit
-        }
-        _state.update { it.copy(ventilationBusy = true, ventilationMessage = "Đang chờ ESP32 xác nhận…") }
-        viewModelScope.launch(Dispatchers.IO) {
-            network.withLock {
-                try {
-                    if (!_loggedIn.value) return@withLock
-                    val current = _state.value
-                    when (val recheck = smokeCoordinator.evaluateFanCommand(current, on)) {
-                        is ManualVentilationDecision.Rejected -> {
-                            _state.update { it.copy(ventilationMessage = recheck.reason) }
-                            return@withLock
+            _state.update { it.copy(ventilationBusy = true, ventilationMessage = "Đang chờ ESP32 xác nhận…") }
+            viewModelScope.launch(Dispatchers.IO) {
+                network.withLock {
+                    try {
+                        if (!_loggedIn.value) return@withLock
+                        val current = _state.value
+                        when (val recheck = smokeCoordinator.evaluateFanCommand(current, on)) {
+                            is ManualVentilationDecision.Rejected -> {
+                                _state.update { it.copy(ventilationMessage = recheck.reason) }
+                                return@withLock
+                            }
+                            ManualVentilationDecision.Allowed -> Unit
                         }
-                        ManualVentilationDecision.Allowed -> Unit
+                        val accepted = Esp32Client.sendFan(current.esp32Ip, on, current.deviceKey)
+                        val error = Esp32Client.lastError
+                        val hardware = refreshLocked()?.hardware
+                        val ok = accepted && hardware?.fanOn == on
+                        val message = if (ok) {
+                            "ESP32 đã xác nhận ${if (on) "bật quạt thông gió" else "tắt quạt thông gió"}."
+                        } else {
+                            error ?: "Chưa xác nhận được trạng thái quạt. Kiểm tra kết nối rồi thử lại."
+                        }
+                        _state.update {
+                            it.copy(
+                                ventilationMessage = message,
+                                logs = if (ok) (listOf(LogItem("smoke", if (on) "Đã bật quạt thông gió" else "Đã tắt quạt thông gió", nowString())) + it.logs).take(200) else it.logs
+                            )
+                        }
+                    } finally {
+                        _state.update { it.copy(ventilationBusy = false) }
                     }
-                    val accepted = Esp32Client.sendFan(current.esp32Ip, on, current.deviceKey)
-                    val error = Esp32Client.lastError
-                    val hardware = refreshLocked()?.hardware
-                    val ok = accepted && hardware?.fanOn == on
-                    val message = if (ok) {
-                        "ESP32 đã xác nhận ${if (on) "bật quạt thông gió" else "tắt quạt thông gió"}."
-                    } else {
-                        error ?: "Chưa xác nhận được trạng thái quạt. Kiểm tra kết nối rồi thử lại."
-                    }
+                }
+            }
+            return
+        }
+
+        val target = activeCloudControlTarget() ?: return
+        if (s.ventilationBusy || s.modeBusy || s.alarmSettingsBusy) return
+        val limit = s.smokeLimit.coerceIn(MIN_SMOKE_LIMIT_PPM, MAX_SMOKE_LIMIT_PPM)
+        val smokeHazard = target.smokeAlert == true || (target.smokePpm != null && target.smokePpm >= limit)
+        if (!on && smokeHazard && s.smokeAutoVentilation) {
+            _state.update { it.copy(ventilationMessage = SmokeVentilationCoordinator.SAFETY_LOCK_MESSAGE) }
+            return
+        }
+        if (!smokeHazard && (target.effectiveMode == HomeMode.AWAY || target.monitoring)) {
+            _state.update { it.copy(ventilationMessage = SmokeVentilationCoordinator.AWAY_LOCK_MESSAGE) }
+            return
+        }
+        _state.update { it.copy(ventilationBusy = true, ventilationMessage = "Đang gửi lệnh qua Cloud…") }
+        launchCloudCommand {
+            cloudCommandMutex.withLock {
+                try {
+                    if (!_loggedIn.value || _state.value.esp32Online) return@withLock
+                    val coordinator = cloudCommandCoordinator ?: return@withLock
+                    val outcome = coordinator.execute(
+                        uid = target.uid,
+                        homeId = target.homeId,
+                        deviceId = target.deviceId,
+                        type = CloudCommandType.FAN_SET,
+                        params = mapOf("on" to on)
+                    )
+                    val (ok, message) = formatCloudOutcome(outcome)
                     _state.update {
                         it.copy(
-                            ventilationMessage = message,
-                            logs = if (ok) (listOf(LogItem("smoke", if (on) "Đã bật quạt thông gió" else "Đã tắt quạt thông gió", nowString())) + it.logs).take(200) else it.logs
+                            ventilationMessage = if (ok) "$message (${if (on) "bật quạt thông gió" else "tắt quạt thông gió"})." else message,
+                            logs = if (ok) (listOf(LogItem("smoke", if (on) "Đã bật quạt thông gió (Cloud)" else "Đã tắt quạt thông gió (Cloud)", nowString())) + it.logs).take(200) else it.logs
                         )
                     }
                 } finally {
@@ -519,22 +805,122 @@ class SmartHomeViewModel internal constructor(
     }
     private fun updateClothesline(retracted: Boolean?, autoRain: Boolean?) {
         val s=_state.value
-        if(!_loggedIn.value || !s.esp32Online || s.hardware?.hasClothesline!=true || s.clothesBusy || s.modeBusy || s.alarmSettingsBusy) return
-        _state.update { it.copy(clothesBusy=true,clothesMessage="Đang chờ ESP32 xác nhận…") }
-        viewModelScope.launch(Dispatchers.IO) { network.withLock {
+        if (s.esp32Online) {
+            if(!_loggedIn.value || s.hardware?.hasClothesline!=true || s.clothesBusy || s.modeBusy || s.alarmSettingsBusy) return
+            _state.update { it.copy(clothesBusy=true,clothesMessage="Đang chờ ESP32 xác nhận…") }
+            viewModelScope.launch(Dispatchers.IO) { network.withLock {
+                try {
+                    if(!_loggedIn.value) return@withLock
+                    val current=_state.value
+                    val accepted=if(retracted!=null) Esp32Client.sendClothesline(current.esp32Ip,retracted,current.deviceKey)
+                        else Esp32Client.sendRainRetraction(current.esp32Ip,autoRain!!,current.deviceKey)
+                    val error=Esp32Client.lastError
+                    val hardware=refreshLocked()?.hardware
+                    val ok=accepted && (if(retracted!=null) hardware?.clothesRetracted==retracted else hardware?.rainRetractEnabled==autoRain)
+                    val message=if(ok) { if(retracted!=null) "ESP32 đã xác nhận vị trí ${if(retracted) "thu vào" else "phơi ra"}." else "ESP32 đã lưu thiết lập tự thu khi mưa." }
+                        else error ?: "Chưa xác nhận được trạng thái giàn phơi. Kiểm tra kết nối rồi thử lại."
+                    _state.update { it.copy(clothesMessage=message) }
+                } finally { _state.update { it.copy(clothesBusy=false) } }
+            } }
+            return
+        }
+
+        if (retracted == null) return
+        val target = activeCloudControlTarget() ?: return
+        if (s.clothesBusy || s.modeBusy || s.alarmSettingsBusy) return
+        _state.update { it.copy(clothesBusy = true, clothesMessage = "Đang gửi lệnh qua Cloud…") }
+        launchCloudCommand {
+            cloudCommandMutex.withLock {
+                try {
+                    if (!_loggedIn.value || _state.value.esp32Online) return@withLock
+                    val coordinator = cloudCommandCoordinator ?: return@withLock
+                    val outcome = coordinator.execute(
+                        uid = target.uid,
+                        homeId = target.homeId,
+                        deviceId = target.deviceId,
+                        type = CloudCommandType.CLOTHES_SET,
+                        params = mapOf("on" to retracted)
+                    )
+                    val (ok, message) = formatCloudOutcome(outcome)
+                    _state.update {
+                        it.copy(
+                            clothesMessage = if (ok) {
+                                "$message (${if (retracted) "thu vào" else "phơi ra"})."
+                            } else {
+                                message
+                            },
+                            logs = if (ok) {
+                                (listOf(
+                                    LogItem(
+                                        "clothesline",
+                                        if (retracted) "Thu giàn phơi (Cloud)" else "Phơi giàn phơi (Cloud)",
+                                        nowString()
+                                    )
+                                ) + it.logs).take(200)
+                            } else {
+                                it.logs
+                            }
+                        )
+                    }
+                } finally {
+                    _state.update { it.copy(clothesBusy = false) }
+                }
+            }
+        }
+    }
+
+    private fun activeCloudControlTarget(nowMs: Long = System.currentTimeMillis()): CloudControlTarget? {
+        val s = _state.value
+        if (!_loggedIn.value || s.esp32Online || cloudCommandCoordinator == null) return null
+        val cloud = cloudManager.state.value
+        val uid = cloud.currentUid?.takeIf { it.isNotBlank() } ?: return null
+        val homeId = cloud.selectedHomeId?.takeIf { it.isNotBlank() } ?: return null
+        if (cloud.status != CloudStatus.READY) return null
+        val snapshot = cloudSnapshot.value ?: return null
+        val deviceId = snapshot.deviceId.takeIf { it.isNotBlank() } ?: return null
+        val resolved = DataSourceResolver.resolve(
+            esp32Online = false,
+            localLastSeen = s.lastSeen,
+            snapshot = snapshot,
+            nowMs = nowMs
+        )
+        if (!resolved.canRemoteControl) return null
+        val effective = snapshot.effectiveState ?: return null
+        return CloudControlTarget(
+            uid = uid,
+            homeId = homeId,
+            deviceId = deviceId,
+            effectiveMode = effective.mode ?: s.mode,
+            monitoring = effective.monitoring ?: false,
+            smokeAlert = effective.smokeAlert,
+            smokePpm = effective.smokePpm
+        )
+    }
+
+    private fun formatCloudOutcome(outcome: CloudCommandOutcome): Pair<Boolean, String> = when (outcome) {
+        is CloudCommandOutcome.Accepted -> true to CloudCommandCoordinator.DEFAULT_ACCEPTED_MESSAGE
+        is CloudCommandOutcome.Rejected -> false to outcome.message
+        is CloudCommandOutcome.Expired -> false to outcome.message
+        is CloudCommandOutcome.Failed -> false to outcome.message
+        is CloudCommandOutcome.Timeout -> false to outcome.message
+        is CloudCommandOutcome.Error -> false to outcome.message
+    }
+
+    private fun launchCloudCommand(block: suspend () -> Unit) {
+        lateinit var job: Job
+        job = viewModelScope.launch(Dispatchers.IO) {
             try {
-                if(!_loggedIn.value) return@withLock
-                val current=_state.value
-                val accepted=if(retracted!=null) Esp32Client.sendClothesline(current.esp32Ip,retracted,current.deviceKey)
-                    else Esp32Client.sendRainRetraction(current.esp32Ip,autoRain!!,current.deviceKey)
-                val error=Esp32Client.lastError
-                val hardware=refreshLocked()?.hardware
-                val ok=accepted && (if(retracted!=null) hardware?.clothesRetracted==retracted else hardware?.rainRetractEnabled==autoRain)
-                val message=if(ok) { if(retracted!=null) "ESP32 đã xác nhận vị trí ${if(retracted) "thu vào" else "phơi ra"}." else "ESP32 đã lưu thiết lập tự thu khi mưa." }
-                    else error ?: "Chưa xác nhận được trạng thái giàn phơi. Kiểm tra kết nối rồi thử lại."
-                _state.update { it.copy(clothesMessage=message) }
-            } finally { _state.update { it.copy(clothesBusy=false) } }
-        } }
+                block()
+            } finally {
+                activeCloudCommandJobs.remove(job)
+            }
+        }
+        activeCloudCommandJobs.add(job)
+    }
+
+    private fun cancelCloudCommandJobs() {
+        val jobs = synchronized(activeCloudCommandJobs) { activeCloudCommandJobs.toList() }
+        jobs.forEach { it.cancel() }
     }
     fun setRules(night: Boolean, door: Boolean) {
         val s = _state.value
