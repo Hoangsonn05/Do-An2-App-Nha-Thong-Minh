@@ -68,11 +68,57 @@ internal fun mapCloudEventToAlertItem(
 internal fun mergeCloudAlerts(
     localAlerts: List<AlertItem>,
     cloudEvents: List<CloudEventRecord>,
-    reviewedCloudAlertIds: Set<String>
+    reviewedCloudAlertIds: Set<String>,
+    localEvents: List<DeviceEvent> = emptyList()
 ): List<AlertItem> {
     if (cloudEvents.isEmpty()) return localAlerts
-    val cloudAlerts = cloudEvents.mapNotNull { event ->
-        mapCloudEventToAlertItem(event, reviewed = "cloud:${event.id}" in reviewedCloudAlertIds)
+    val localAlertIds = localAlerts.map { it.id }.toSet()
+    val seenStreamSeq = HashSet<Pair<String, Long>>(localAlerts.size + localEvents.size)
+    val seenKindSeqTs = HashSet<Triple<String, Long, Long>>(localEvents.size)
+    val seenTypeTs = HashSet<Pair<AlertType, Long>>(localAlerts.size)
+
+    for (alert in localAlerts) {
+        if (alert.timestamp > 0L) {
+            seenTypeTs += alert.type to alert.timestamp
+        }
+        val colonIdx = alert.id.lastIndexOf(':')
+        if (colonIdx > 0 && colonIdx < alert.id.lastIndex) {
+            val streamPart = alert.id.substring(0, colonIdx)
+            val seqPart = alert.id.substring(colonIdx + 1).toLongOrNull()
+            if (seqPart != null && streamPart.isNotBlank()) {
+                seenStreamSeq += streamPart to seqPart
+                runCatching { CloudMapper.toCloudStream(streamPart) }.getOrNull()?.let { cloudStream ->
+                    seenStreamSeq += cloudStream to seqPart
+                }
+            }
+        }
+    }
+
+    for (local in localEvents) {
+        val belongsToAlert = local.id in localAlertIds ||
+            (local.incidentKey != null && local.incidentKey in localAlertIds)
+        if (!belongsToAlert) continue
+        seenStreamSeq += local.stream to local.seq
+        runCatching { CloudMapper.toCloudStream(local.stream) }.getOrNull()?.let { cloudStream ->
+            seenStreamSeq += cloudStream to local.seq
+        }
+        if (local.timestamp > 0L) {
+            seenKindSeqTs += Triple(local.kind, local.seq, local.timestamp)
+        }
+    }
+
+    val cloudAlerts = ArrayList<AlertItem>(cloudEvents.size)
+    for (event in cloudEvents) {
+        if ((event.stream to event.seq) in seenStreamSeq) continue
+        val deviceTs = event.deviceTs?.takeIf { it > 0L }
+        if (deviceTs != null && Triple(event.type, event.seq, deviceTs) in seenKindSeqTs) continue
+        val item = mapCloudEventToAlertItem(
+            event = event,
+            reviewed = "cloud:${event.id}" in reviewedCloudAlertIds
+        ) ?: continue
+        if (item.id in localAlertIds) continue
+        if (deviceTs != null && (item.type to deviceTs) in seenTypeTs) continue
+        cloudAlerts += item
     }
     if (cloudAlerts.isEmpty()) return localAlerts
     return (cloudAlerts + localAlerts)
@@ -174,8 +220,8 @@ fun AlertsScreen(state: SmartHomeState, onReview: (String) -> Unit, onReviewAll:
             listState.scrollToItem(0)
         }
     }
-    val allAlerts = remember(state.alerts, cloudEvents, reviewedCloudSet) {
-        mergeCloudAlerts(state.alerts, cloudEvents, reviewedCloudSet)
+    val allAlerts = remember(state.alerts, state.deviceEvents, cloudEvents, reviewedCloudSet) {
+        mergeCloudAlerts(state.alerts, cloudEvents, reviewedCloudSet, state.deviceEvents)
     }
     val unreadCount = allAlerts.count { !it.reviewed }
     val alerts = allAlerts.filter { (!onlyUnread || !it.reviewed) && (category == null || it.type == category) }

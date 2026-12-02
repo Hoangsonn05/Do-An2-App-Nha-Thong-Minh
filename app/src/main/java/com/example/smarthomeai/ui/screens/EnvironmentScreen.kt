@@ -26,6 +26,7 @@ import com.example.smarthomeai.data.*
 import com.example.smarthomeai.ui.components.*
 import com.example.smarthomeai.ui.theme.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -81,12 +82,44 @@ fun EnvironmentScreen(state: SmartHomeState, onRefresh: () -> Unit, onNavigate: 
     } else {
         null
     }
-    val resolvedSource = remember(state.esp32Online, state.lastSeen, cloudSnapshot) {
+    var nowMs by remember(state.esp32Online, state.lastSeen, cloudSnapshot) {
+        mutableLongStateOf(System.currentTimeMillis())
+    }
+    val resolvedSource = remember(state.esp32Online, state.lastSeen, cloudSnapshot, nowMs) {
         DataSourceResolver.resolve(
             esp32Online = state.esp32Online,
             localLastSeen = state.lastSeen,
-            snapshot = cloudSnapshot
+            snapshot = cloudSnapshot,
+            nowMs = nowMs
         )
+    }
+    LaunchedEffect(state.esp32Online, state.lastSeen, cloudSnapshot) {
+        while (!state.esp32Online) {
+            val currentResolved = DataSourceResolver.resolve(
+                esp32Online = state.esp32Online,
+                localLastSeen = state.lastSeen,
+                snapshot = cloudSnapshot,
+                nowMs = nowMs
+            )
+            val staleRemainingMs = currentResolved.updatedAt
+                ?.takeIf { !currentResolved.isStale }
+                ?.let { (it + DataSourceResolver.STALE_THRESHOLD_MS + 1L) - nowMs }
+            val controlRemainingMs = if (currentResolved.canRemoteControl) {
+                cloudSnapshot?.deviceState?.receivedAt
+                    ?.let { (it + DataSourceResolver.DEVICE_CONTROL_FRESH_MS + 1L) - nowMs }
+            } else {
+                null
+            }
+            val nextDeadlineRemaining = listOfNotNull(staleRemainingMs, controlRemainingMs).minOrNull()
+                ?: break
+            if (nextDeadlineRemaining <= 0L) {
+                nowMs = maxOf(System.currentTimeMillis(), nowMs + 1L)
+                continue
+            }
+            val stepMs = minOf(nextDeadlineRemaining, 30_000L)
+            delay(stepMs)
+            nowMs = maxOf(System.currentTimeMillis(), nowMs + stepMs)
+        }
     }
     val cloudFallbackSnapshot = cloudSnapshot?.takeIf { resolvedSource.source == DataSource.CLOUD }
     val refreshAll: () -> Unit = {
@@ -152,7 +185,7 @@ fun EnvironmentScreen(state: SmartHomeState, onRefresh: () -> Unit, onNavigate: 
     }
     val logs = state.logs.filter { logFilter == "all" || if(logFilter == "motion") it.kind == "motion" else it.kind != "motion" }
     AppPage("Cảm biến", "", if(mainPage) "sensors" else "env", onNavigate, if(mainPage) null else onBack) {
-        item { ConnectionCard(state, refreshAll) }
+        item { ConnectionCard(state, refreshAll, cloudOnline = resolvedSource.canRemoteControl) }
         if (!state.esp32Online) {
             item {
                 DataSourceStatusRow(

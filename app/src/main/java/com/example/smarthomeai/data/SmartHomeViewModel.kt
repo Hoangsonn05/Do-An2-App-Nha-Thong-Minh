@@ -27,6 +27,7 @@ import com.example.smarthomeai.cloud.EventSeverity
 import com.example.smarthomeai.cloud.GatewaySyncUiState
 import com.example.smarthomeai.cloud.toGatewayInput
 import com.example.smarthomeai.ui.components.cloudEventTitle
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -40,20 +41,25 @@ import java.io.File
 import java.util.Collections
 
 internal class CloudCriticalAlertTracker(
-    initialSessionStartMs: Long = System.currentTimeMillis(),
     private val maxTrackedIds: Int = MAX_TRACKED_CLOUD_ALERT_IDS
 ) {
-    private var sessionStartMs: Long = initialSessionStartMs
+    private var baselinePending: Boolean = true
     private val notifiedEventIds = LinkedHashSet<String>()
 
     @Synchronized
-    fun resetSession(nowMs: Long = System.currentTimeMillis()) {
-        sessionStartMs = nowMs
+    fun markBaselinePending() {
+        baselinePending = true
+    }
+
+    @Synchronized
+    fun resetSession() {
+        baselinePending = true
         notifiedEventIds.clear()
     }
 
     @Synchronized
     fun clear() {
+        baselinePending = true
         notifiedEventIds.clear()
     }
 
@@ -64,11 +70,19 @@ internal class CloudCriticalAlertTracker(
         notifyEnabled: Boolean,
         smokeAlertsEnabled: Boolean
     ): List<CloudEventRecord> {
-        if (esp32Online || !notifyEnabled || events.isEmpty()) return emptyList()
+        if (esp32Online) {
+            baselinePending = true
+            return emptyList()
+        }
+        if (baselinePending) {
+            events.forEach { rememberIdLocked(it.id) }
+            baselinePending = false
+            return emptyList()
+        }
+        if (!notifyEnabled || events.isEmpty()) return emptyList()
         val selected = mutableListOf<CloudEventRecord>()
         for (event in events) {
             if (event.severity != EventSeverity.CRITICAL.wireValue) continue
-            if (event.receivedAt <= sessionStartMs) continue
             if (event.id in notifiedEventIds) continue
             if (event.type.startsWith("smoke_") && !smokeAlertsEnabled) continue
             rememberIdLocked(event.id)
@@ -255,29 +269,32 @@ class SmartHomeViewModel internal constructor(
             esp32OnlineFlow.collect { online ->
                 if (online) {
                     cancelCloudCommandJobs()
+                    cloudAlertTracker.markBaselinePending()
                 }
             }
         }
         viewModelScope.launch {
-            cloudSnapshot
-                .map { it?.recentEvents.orEmpty() }
-                .distinctUntilChanged()
-                .collect { recentEvents ->
-                    val current = _state.value
-                    val alertsToNotify = cloudAlertTracker.selectNewAlerts(
-                        events = recentEvents,
-                        esp32Online = current.esp32Online,
-                        notifyEnabled = current.notifyEnabled,
-                        smokeAlertsEnabled = current.smokeAlertsEnabled
-                    )
-                    alertsToNotify.forEach { event ->
-                        notifier.notify(
-                            cloudEventTitle(event.type),
-                            "Cảnh báo từ xa qua Cloud · Chạm để xem Nhật ký.",
-                            "cloud:${event.id}"
-                        )
-                    }
+            cloudSnapshot.collect { snapshot ->
+                val current = _state.value
+                if (current.esp32Online || snapshot == null) {
+                    cloudAlertTracker.markBaselinePending()
+                    return@collect
                 }
+                if (snapshot.loading) return@collect
+                val alertsToNotify = cloudAlertTracker.selectNewAlerts(
+                    events = snapshot.recentEvents,
+                    esp32Online = false,
+                    notifyEnabled = current.notifyEnabled,
+                    smokeAlertsEnabled = current.smokeAlertsEnabled
+                )
+                alertsToNotify.forEach { event ->
+                    notifier.notify(
+                        cloudEventTitle(event.type),
+                        "Cảnh báo từ xa qua Cloud · Chạm để xem Nhật ký.",
+                        "cloud:${event.id}"
+                    )
+                }
+            }
         }
         viewModelScope.launch(Dispatchers.IO) { val saved = storage.samples(); _state.update { it.copy(samples = (saved + it.samples).distinctBy { p -> p.timestamp }.sortedBy { p -> p.timestamp }) } }
         viewModelScope.launch(Dispatchers.IO) {
@@ -987,15 +1004,12 @@ class SmartHomeViewModel internal constructor(
     }
 
     private fun launchCloudCommand(block: suspend () -> Unit) {
-        lateinit var job: Job
-        job = viewModelScope.launch(Dispatchers.IO) {
-            try {
-                block()
-            } finally {
-                activeCloudCommandJobs.remove(job)
-            }
+        val job = viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            block()
         }
         activeCloudCommandJobs.add(job)
+        job.invokeOnCompletion { activeCloudCommandJobs.remove(job) }
+        job.start()
     }
 
     private fun cancelCloudCommandJobs() {

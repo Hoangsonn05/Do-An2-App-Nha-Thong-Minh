@@ -94,7 +94,20 @@ fun HomeScreen(state: SmartHomeState, onSetDevice: (DeviceType, Boolean) -> Unit
         }
     }
 
-    AppPage("Nhà của tôi", "", "home", onNavigate, unreadAlerts = state.alerts.count { !it.reviewed }) {
+    val unreadAlerts = remember(state.esp32Online, state.alerts, state.deviceEvents, cloudSnapshot) {
+        if (state.esp32Online) {
+            state.alerts.count { !it.reviewed }
+        } else {
+            mergeCloudAlerts(
+                localAlerts = state.alerts,
+                cloudEvents = cloudSnapshot?.recentEvents.orEmpty(),
+                reviewedCloudAlertIds = emptySet(),
+                localEvents = state.deviceEvents
+            ).count { !it.reviewed }
+        }
+    }
+
+    AppPage("Nhà của tôi", "", "home", onNavigate, unreadAlerts = unreadAlerts) {
         item {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -204,7 +217,7 @@ fun HomeScreen(state: SmartHomeState, onSetDevice: (DeviceType, Boolean) -> Unit
                     Reading("Mưa", rainText, Modifier.weight(1f))
                     Reading("Chuyển động", motionText, Modifier.weight(1f))
                 }
-                val cloudSmokeHazard = resolvedSource.canRemoteControl &&
+                val cloudSmokeHazard = cloudFallbackSnapshot != null &&
                     (effectiveCloudState?.smokeAlert == true || (smokePpm != null && smokePpm >= state.smokeLimit))
                 Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                     Reading(

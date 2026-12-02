@@ -433,8 +433,23 @@ fun CloudReadOnlySummaryCard(
             )
         }
 
+        val rainLabel = when (st?.raining) {
+            true -> "Đang mưa"
+            false -> "Không mưa"
+            null -> null
+        }
+        val clothesLabel = when (st?.clothesRetracted) {
+            true -> "Đã thu vào"
+            false -> "Đang phơi ngoài"
+            null -> null
+        }
+        val rainClothesText = if (rainLabel != null || clothesLabel != null) {
+            "Mưa: ${rainLabel ?: "—"} · Giàn phơi: ${clothesLabel ?: "—"}"
+        } else {
+            "Mưa & giàn phơi: Xem trong sự kiện Cloud"
+        }
         Text(
-            text = "Mưa & giàn phơi: Xem trong sự kiện Cloud",
+            text = rainClothesText,
             style = MaterialTheme.typography.bodySmall,
             color = TextGray,
             modifier = Modifier.padding(top = 10.dp)

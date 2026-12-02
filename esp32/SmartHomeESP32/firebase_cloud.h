@@ -105,6 +105,7 @@ struct CloudAck {
   char cmdId[65];
   char result[16]; // "ok" | "rejected" | "failed" | "expired"
   int64_t epochMs;
+  uint8_t retries;
 };
 
 portMUX_TYPE cloudStateMux = portMUX_INITIALIZER_UNLOCKED;
@@ -127,6 +128,7 @@ constexpr uint32_t TELEMETRY_INTERVAL_MS = 120000;
 constexpr uint32_t HEAP_LOG_INTERVAL_MS = 60000;
 constexpr size_t PROCESSED_RING_SIZE = 32;
 constexpr size_t MAX_EVENTS_PER_LOOP = 5;
+constexpr uint8_t MAX_ACK_RETRIES = 3;
 constexpr uint32_t BACKOFF_STEPS_MS[] = {2000, 5000, 15000, 30000};
 
 struct CloudAuthSession {
@@ -481,14 +483,26 @@ bool loadExistingAcks(WiFiClientSecure& tlsClient) {
   return true;
 }
 
-bool ackExistsRemote(WiFiClientSecure& tlsClient, const char* cmdId) {
-  if (!isValidCmdId(cmdId)) return false;
+enum class RemoteAckStatus {
+  NOT_FOUND,
+  EXISTS,
+  ERROR
+};
+
+RemoteAckStatus checkAckExistsRemote(WiFiClientSecure& tlsClient, const char* cmdId) {
+  if (!isValidCmdId(cmdId)) return RemoteAckStatus::ERROR;
   String resp;
   const String path = String("/acks/") + cmdId + ".json?shallow=true";
   const int code = rtdbRequest(tlsClient, "GET", path, nullptr, resp);
-  if (code != 200) return false;
+  if (code != 200) {
+    Serial.printf("[Cloud] Ack check %s failed, HTTP=%d (skipping poll)\n", cmdId, code);
+    scheduleBackoff("ack check");
+    return RemoteAckStatus::ERROR;
+  }
   resp.trim();
-  return resp != "null" && resp.length() > 0;
+  return (resp != "null" && resp.length() > 0)
+      ? RemoteAckStatus::EXISTS
+      : RemoteAckStatus::NOT_FOUND;
 }
 
 bool sendAck(WiFiClientSecure& tlsClient, const CloudAck& ack) {
@@ -545,7 +559,7 @@ bool pushDeviceState(WiFiClientSecure& tlsClient, const CloudStateSnapshot& snap
     doc["deviceTs"] = snap.epochMs;
   }
 
-  // Whitelist 12 truong chinh xac trong state/device/values theo database.rules.src.json ($other: false)
+  // Whitelist 16 truong chinh xac trong state/device/values theo database.rules.src.json ($other: false)
   JsonObject values = doc["values"].to<JsonObject>();
   values["light"] = snap.light;
   values["door"] = snap.door;
@@ -762,9 +776,15 @@ void pollCommands(WiFiClientSecure& tlsClient) {
     const char* status = obj["status"] | "";
     if (strcmp(status, "pending") != 0) continue;
 
-    if (acksTruncated && ackExistsRemote(tlsClient, cmdId)) {
-      markCmdProcessed(cmdId);
-      continue;
+    if (acksTruncated) {
+      const RemoteAckStatus ackStatus = checkAckExistsRemote(tlsClient, cmdId);
+      if (ackStatus == RemoteAckStatus::EXISTS) {
+        markCmdProcessed(cmdId);
+        continue;
+      }
+      if (ackStatus == RemoteAckStatus::ERROR) {
+        return;
+      }
     }
 
     PendingCmdCandidate& c = candidates[candCount];
@@ -888,9 +908,16 @@ void firebaseCloudTask(void*) {
     CloudAck ack{};
     bool ackProcessed = false;
     while (xQueueReceive(cloudAckQueue, &ack, 0) == pdTRUE) {
-      ackProcessed = true;
-      if (!sendAck(tlsClient, ack)) {
-        // Neu fail do mang, khong day nguoc tranh ket hang doi; lenh da o processedCmdIds
+      if (sendAck(tlsClient, ack)) {
+        ackProcessed = true;
+      } else {
+        if (ack.retries < MAX_ACK_RETRIES) {
+          ack.retries++;
+          xQueueSendToFront(cloudAckQueue, &ack, 0);
+        } else {
+          Serial.printf("[Cloud] Ack %s dropped after %u retries\n",
+                        ack.cmdId, (unsigned)MAX_ACK_RETRIES);
+        }
         break;
       }
     }

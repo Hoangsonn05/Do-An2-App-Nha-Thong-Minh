@@ -53,8 +53,9 @@ fun AppRoot(vm: SmartHomeViewModel = viewModel(), pendingAlert: String? = null,
     val context = LocalContext.current
     val activity = context as ComponentActivity
     val owner = rememberOwnerConfirmation(
-        state.deviceKey,
-        (state.esp32Online && state.hardware?.authRequired == false) || (!state.esp32Online && cloudControlReady)
+        deviceKey = state.deviceKey,
+        allowLanConfirmation = state.esp32Online && state.hardware?.authRequired == false,
+        isCloudConfirmation = !state.esp32Online && cloudControlReady
     ) { action ->
         when(action) {
             "DOOR" -> vm.setDevice(com.example.smarthomeai.data.DeviceType.DOOR,true)

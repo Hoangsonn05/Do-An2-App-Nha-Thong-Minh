@@ -300,8 +300,79 @@ class CloudTelemetryEventsAlertTest {
     }
 
     @Test
+    fun mergeCloudAlerts_deduplicatesLanAndCloudAlertsByStreamSeqAndDeviceTs() {
+        val localDirectAlert = AlertItem(
+            type = AlertType.SMOKE,
+            title = "Phát hiện khói vượt ngưỡng",
+            time = "10:00",
+            id = "aabbccdd-gen:5",
+            timestamp = T0 + 4_500L
+        )
+        val localIncidentAlert = AlertItem(
+            type = AlertType.MOTION,
+            title = "Cảm biến chuyển động kích hoạt báo động",
+            time = "10:01",
+            id = "incident:1:2",
+            timestamp = T0 + 9_500L,
+            incidentKey = "incident:1:2"
+        )
+        val localEvents = listOf(
+            DeviceEvent(
+                id = "aabbccdd-gen:6",
+                seq = 6L,
+                stream = "aabbccdd-gen",
+                boot = 1L,
+                incident = 2L,
+                kind = "motion_alarm",
+                timestamp = T0 + 9_500L,
+                uptime = 40_000L
+            )
+        )
+        val cloudEvents = listOf(
+            CloudEventRecord(
+                id = "g_${CloudMapper.toCloudStream("aabbccdd-gen")}_5",
+                type = "smoke_detected",
+                severity = "critical",
+                stream = CloudMapper.toCloudStream("aabbccdd-gen"),
+                seq = 5L,
+                receivedAt = T0 + 5_000L,
+                deviceTs = T0 + 4_500L
+            ),
+            CloudEventRecord(
+                id = "d_0123456789abcdef_6",
+                type = "motion_alarm",
+                severity = "critical",
+                stream = "0123456789abcdef",
+                seq = 6L,
+                receivedAt = T0 + 10_000L,
+                deviceTs = T0 + 9_500L
+            ),
+            CloudEventRecord(
+                id = "d_0123456789abcdef_7",
+                type = "rain_started",
+                severity = "warn",
+                stream = "0123456789abcdef",
+                seq = 7L,
+                receivedAt = T0 + 12_000L,
+                deviceTs = T0 + 11_500L
+            )
+        )
+
+        val merged = mergeCloudAlerts(
+            localAlerts = listOf(localIncidentAlert, localDirectAlert),
+            cloudEvents = cloudEvents,
+            reviewedCloudAlertIds = emptySet(),
+            localEvents = localEvents
+        )
+        assertEquals(3, merged.size)
+        assertEquals("cloud:d_0123456789abcdef_7", merged[0].id)
+        assertEquals("incident:1:2", merged[1].id)
+        assertEquals("aabbccdd-gen:5", merged[2].id)
+    }
+
+    @Test
     fun cloudCriticalAlertTracker_filtersHistory_dedupsIds_respectsLanAndSettings_andResetsOnLogout() {
-        val tracker = CloudCriticalAlertTracker(initialSessionStartMs = T0, maxTrackedIds = 200)
+        val tracker = CloudCriticalAlertTracker(maxTrackedIds = 200)
 
         val historicalCritical = CloudEventRecord(
             id = "d_stream_1",
@@ -325,7 +396,7 @@ class CloudTelemetryEventsAlertTest {
             severity = "critical",
             stream = "stream",
             seq = 3L,
-            receivedAt = T0 + 2_000L
+            receivedAt = T0 - 500L // even if server timestamp < client clock, new event after baseline still notifies
         )
         val newMotion = CloudEventRecord(
             id = "d_stream_4",
@@ -336,20 +407,40 @@ class CloudTelemetryEventsAlertTest {
             receivedAt = T0 + 3_000L
         )
 
-        // LAN online -> zero notifications
+        // First Cloud snapshot after login/offline seeds baseline without firing historical events
         assertTrue(
             tracker.selectNewAlerts(
-                events = listOf(newSmoke, newMotion),
+                events = listOf(historicalCritical),
+                esp32Online = false,
+                notifyEnabled = true,
+                smokeAlertsEnabled = true
+            ).isEmpty()
+        )
+
+        // LAN online -> zero notifications & marks baseline pending again
+        assertTrue(
+            tracker.selectNewAlerts(
+                events = listOf(historicalCritical, newSmoke, newMotion),
                 esp32Online = true,
                 notifyEnabled = true,
                 smokeAlertsEnabled = true
             ).isEmpty()
         )
 
-        // notifyEnabled = false -> zero notifications
+        // Transition LAN -> offline re-seeds baseline with events already active during LAN
         assertTrue(
             tracker.selectNewAlerts(
-                events = listOf(newSmoke, newMotion),
+                events = listOf(historicalCritical),
+                esp32Online = false,
+                notifyEnabled = true,
+                smokeAlertsEnabled = true
+            ).isEmpty()
+        )
+
+        // notifyEnabled = false -> zero notifications (baseline already seeded)
+        assertTrue(
+            tracker.selectNewAlerts(
+                events = listOf(historicalCritical, newSmoke, newMotion),
                 esp32Online = false,
                 notifyEnabled = false,
                 smokeAlertsEnabled = true
@@ -384,15 +475,16 @@ class CloudTelemetryEventsAlertTest {
             ).isEmpty()
         )
 
-        // Logout / resetSession -> clears dedup set & updates session start cutoff
-        tracker.resetSession(nowMs = T0 + 10_000L)
-        val afterResetOld = tracker.selectNewAlerts(
-            events = listOf(newSmoke, newMotion),
-            esp32Online = false,
-            notifyEnabled = true,
-            smokeAlertsEnabled = true
+        // Logout / resetSession -> clears dedup set & re-seeds on next snapshot
+        tracker.resetSession()
+        assertTrue(
+            tracker.selectNewAlerts(
+                events = listOf(newSmoke, newMotion),
+                esp32Online = false,
+                notifyEnabled = true,
+                smokeAlertsEnabled = true
+            ).isEmpty()
         )
-        assertTrue(afterResetOld.isEmpty())
 
         val afterResetFresh = CloudEventRecord(
             id = "d_stream_5",
@@ -403,7 +495,7 @@ class CloudTelemetryEventsAlertTest {
             receivedAt = T0 + 11_000L
         )
         val firedFresh = tracker.selectNewAlerts(
-            events = listOf(afterResetFresh),
+            events = listOf(newSmoke, newMotion, afterResetFresh),
             esp32Online = false,
             notifyEnabled = true,
             smokeAlertsEnabled = true

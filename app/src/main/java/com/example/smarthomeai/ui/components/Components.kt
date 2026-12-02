@@ -132,17 +132,51 @@ fun StatusPill(text: String, color: Color = Blue600, background: Color = Blue50)
 }
 
 @Composable
-fun ConnectionCard(state: SmartHomeState, onRefresh: () -> Unit, onSetup: (() -> Unit)? = null) {
+fun ConnectionCard(
+    state: SmartHomeState,
+    onRefresh: () -> Unit,
+    onSetup: (() -> Unit)? = null,
+    cloudOnline: Boolean = false
+) {
+    val showCloudOnline = !state.esp32Online && cloudOnline
     WhiteCard(Modifier.fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(if(state.esp32Online) Icons.Default.Wifi else Icons.Default.WifiOff, null,
-                tint = if(state.esp32Online) Blue600 else OrangeWarn, modifier = Modifier.size(22.dp))
+            Icon(
+                when {
+                    state.esp32Online -> Icons.Default.Wifi
+                    showCloudOnline -> Icons.Default.CloudDone
+                    else -> Icons.Default.WifiOff
+                },
+                null,
+                tint = when {
+                    state.esp32Online -> Blue600
+                    showCloudOnline -> GreenOk
+                    else -> OrangeWarn
+                },
+                modifier = Modifier.size(22.dp)
+            )
             Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
-                Text(if(state.esp32Online) "ESP32 đang kết nối" else "ESP32 chưa kết nối", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                Text(if(state.lastSeen == 0L) "Chưa có dữ liệu cảm biến" else if(state.esp32Online) "Cập nhật ${timeOnly(state.lastSeen)}" else "Số liệu cũ · ${nowString(state.lastSeen)}",
-                    style = MaterialTheme.typography.bodySmall, color = TextGray)
+                Text(
+                    when {
+                        state.esp32Online -> "ESP32 đang kết nối"
+                        showCloudOnline -> "ESP32 trực tuyến (Cloud)"
+                        else -> "ESP32 chưa kết nối"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    when {
+                        showCloudOnline -> "Điều khiển & giám sát từ xa qua Cloud"
+                        state.lastSeen == 0L -> "Chưa có dữ liệu cảm biến"
+                        state.esp32Online -> "Cập nhật ${timeOnly(state.lastSeen)}"
+                        else -> "Số liệu cũ · ${nowString(state.lastSeen)}"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextGray
+                )
             }
-            if(!state.esp32Online && onSetup != null) TextButton(onClick = onSetup) { Text("Kết nối") }
+            if(!state.esp32Online && !showCloudOnline && onSetup != null) TextButton(onClick = onSetup) { Text("Kết nối") }
             else IconButton(onClick = onRefresh) { Icon(Icons.Default.Refresh, "Kết nối lại", tint = Blue600) }
         }
     }
