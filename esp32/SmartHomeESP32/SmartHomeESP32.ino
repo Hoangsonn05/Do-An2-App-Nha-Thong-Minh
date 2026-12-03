@@ -1,12 +1,12 @@
 /*
  * SMART HOME ESP32 - TOAN BO CHUONG TRINH TRONG MOT FILE
  * Arduino IDE: ESP32 Dev Module.
- * Thu vien: DHT sensor library, Adafruit Unified Sensor, ESP32Servo, ArduinoJson (v7.x).
+ * Thu vien: DHT sensor library, Adafruit Unified Sensor, ESP32Servo, MFRC522, ArduinoJson.
  *
  * Bo sung:
- * - HOME: dieu khien binh thuong, PIR bat coi 3 giay.
+ * - HOME: PIR dieu khien den; LED canh bao va coi theo lenh bao dong.
  * - AWAY: tat den, dong cua va giam sat ngay khi vung cua an toan.
- * - Khi giam sat: PIR bat coi 10 giay. Sieu am chi kiem tra vung cua.
+ * - Khi giam sat: PIR nhay LED canh bao va coi 10 giay. Sieu am chi kiem tra vung cua.
  * - HOME: cua dang mo, vung cua trong 5 giay thi tu dong dong.
  *
  * Servo dung nguon 5V ngoai, GND chung.
@@ -19,6 +19,8 @@
 #include <DHT.h>
 #include <ESP32Servo.h>
 #include <Preferences.h>
+#include <driver/gpio.h>
+#include "LongSensors.h"
 #include <time.h>
 #include <sys/time.h>
 
@@ -29,12 +31,14 @@
 #if __has_include("wifi_config.h")
 #include "wifi_config.h"
 #else
-const char* WIFI_SSID = "";
-const char* WIFI_PASS = "";
+const char* WIFI_SSID = "uneti.edu.vn";
+const char* WIFI_PASS = "uneti.edu.vn";
 #endif
 
 // Dat 0 de tat hoan toan Cloud task ngay ca khi da co firebase_config.h.
+#ifndef ENABLE_FIREBASE_CLOUD
 #define ENABLE_FIREBASE_CLOUD 1
+#endif
 
 // Copy firebase_config.example.h thanh firebase_config.h de bat Cloud Core 0.
 #if ENABLE_FIREBASE_CLOUD && __has_include("firebase_config.h")
@@ -55,31 +59,16 @@ const char* FIREBASE_DEVICE_ID    = "";
 // De trong de ket noi bang IP trong cung LAN.
 const char* DEVICE_KEY = "";
 
-constexpr int DHT_PIN = 4;
-constexpr int PIR_PIN = 32;
-constexpr int OBSTACLE_PIN = 27;
 
-constexpr int TRIG_PIN = 16;
-constexpr int ECHO_PIN = 17;
-constexpr int RAIN_PIN = 33;
 
-constexpr int SERVO_PIN = 18;
-constexpr int LIGHT_PIN = 25;
-constexpr int ALARM_PIN = 26;
-
-constexpr int CLOTHES_SERVO_PIN = 19;
-constexpr int BUZZER_PIN = 14;
-
-// true: coi thu dong; false: coi chu dong.
-constexpr bool BUZZER_PASSIVE = true;
-constexpr uint32_t BUZZER_FREQUENCY = 2000;
-constexpr uint8_t BUZZER_PWM_CHANNEL = 14;
 
 constexpr int CLOTHES_RETRACTED_ANGLE = 0;
 constexpr int CLOTHES_EXTENDED_ANGLE = 90;
+constexpr uint32_t SERVO_MOVE_MS = 1200;
+constexpr uint32_t SERVO_GAP_MS = 300;
+constexpr uint32_t SERVO_STARTUP_MS = 2000;
 
-constexpr bool OBSTACLE_ACTIVE_LOW = true;
-constexpr bool RAIN_ACTIVE_LOW = true;
+
 
 constexpr int SERVO_CLOSED_ANGLE = 0;
 constexpr int SERVO_OPEN_ANGLE = 90;
@@ -92,8 +81,8 @@ constexpr float ULTRASONIC_ALARM_CM = 10.0f;
 // Tu dong dong cua sau 5 giay khong co vat can.
 constexpr uint32_t DOOR_AUTO_CLOSE_MS = 5000;
 
-// ECHO--1k--GPIO17--2k--GND.
-// LED noi tiep dien tro 220-330 ohm.
+// ECHO--2k--GPIO25--3.3k--GND.
+// LED den GPIO2 HIGH, LED canh bao GPIO15 LOW; moi LED co 680 ohm.
 // Servo dung nguon 5V ngoai va GND chung.
 
 // ===== END CONFIG =====
@@ -241,7 +230,6 @@ public:
     if (motionStarted) {
       if (mode == HOME) {
         emit("motion_home");
-        if (!alarm) startAlarm(now, "motion");
       } else if (protecting() && !alarm) {
         incident = ++incidentCounter;
         phase = ALARM;
@@ -289,13 +277,8 @@ private:
 
 
 // ===== BEGIN MQ2 VENTILATION =====
-// MQ-2 (GPIO34, ADC1) + servo cua so (GPIO21) + quat (GPIO22).
-// AO 5V -> cau phan ap 10k (tren) / 20k (duoi) -> GPIO34.
+// Long_BoSung: MQ-2 AO qua chia ap 12k/20k vao GPIO35 (ADC1).
 // Servo cua so dung nguon 5V ngoai, GND chung.
-constexpr int MQ2_PIN = 34;
-constexpr int WINDOW_SERVO_PIN = 21;
-constexpr int FAN_PIN = 22;
-constexpr bool FAN_ACTIVE_HIGH = true;
 
 constexpr int WINDOW_CLOSED_ANGLE = 0;
 constexpr int WINDOW_OPEN_ANGLE = 90;
@@ -432,9 +415,8 @@ uint32_t lastGoodDht = 0;
 
 int lastServo = -1;
 int lastClothesServo = -1;
-int lastBuzzer = -1;
 
-bool buzzerReady = false;
+
 bool pirReady = false;
 bool setupPortal = false;
 
@@ -455,6 +437,86 @@ String savedSsid;
 String savedPass;
 
 
+LongSensors longSensors;
+int rainRaw = 0;
+int rainWetAdc = 0, rainDryAdc = 0;
+
+bool rainCalibrated() {
+  return rainWetAdc != rainDryAdc;
+}
+
+bool readRain() {
+  rainRaw = analogRead(RAIN_PIN);
+  if (!rainCalibrated()) return false;
+  const bool wetReadsLower = rainWetAdc < rainDryAdc;
+  if (rainInput.value) return wetReadsLower ? rainRaw < rainDryAdc : rainRaw > rainDryAdc;
+  return wetReadsLower ? rainRaw <= rainWetAdc : rainRaw >= rainWetAdc;
+}
+
+void printSmokeStatus();
+
+void serviceSerialCommands() {
+  static char command[24];
+  static size_t length = 0;
+  static int drySample = -1;
+  // Bound work per loop, including when a serial client floods the port.
+  for (int remaining = 24; remaining > 0 && Serial.available(); --remaining) {
+    const int c = Serial.read();
+    if (c == '\r') continue;
+    if (c != '\n') {
+      if (length < sizeof(command)) {
+        command[length++] = static_cast<char>(toupper(static_cast<unsigned char>(c)));
+      }
+      continue;
+    }
+    if (length == sizeof(command)) {
+      length = 0;
+      continue;
+    }
+    command[length] = '\0';
+    length = 0;
+    if (strcmp(command, "MQ2 STATUS") == 0) {
+      printSmokeStatus();
+      continue;
+    }
+    const bool dry = strcmp(command, "RAIN DRY") == 0;
+    const bool wet = strcmp(command, "RAIN WET") == 0;
+    if (strcmp(command, "RAIN STATUS") == 0) {
+      Serial.printf("RAIN ADC=%d calibrated=%d wet=%d dry=%d\n",
+                    analogRead(RAIN_PIN), rainCalibrated(), rainWetAdc, rainDryAdc);
+      continue;
+    }
+    if (!dry && !wet) continue;
+    int sum = 0;
+    for (int i = 0; i < 16; ++i) sum += analogRead(RAIN_PIN);
+    const int sample = sum / 16;
+    if (dry) {
+      drySample = sample;
+      clothesline.autoRain = false;
+      settings.putBool("clothesAuto", false);
+      Serial.printf("RAIN DRY=%d. Wet the plate and send RAIN WET.\n", sample);
+      continue;
+    }
+    if (drySample < 0 || abs(sample - drySample) < 40) {
+      Serial.printf("RAIN WET=%d. First record dry; readings must differ by at least 40.\n", sample);
+      continue;
+    }
+    const int wetThreshold = (3 * sample + drySample) / 4;
+    const int dryThreshold = (sample + 3 * drySample) / 4;
+    const uint32_t packed = (static_cast<uint32_t>(wetThreshold) << 12) | dryThreshold;
+    if (settings.putUInt("rainAdcV1", packed) != sizeof(packed)) {
+      Serial.println("RAIN: unable to save calibration");
+      continue;
+    }
+    rainWetAdc = wetThreshold;
+    rainDryAdc = dryThreshold;
+    rainInput.begin(readRain(), millis());
+    drySample = -1;
+    Serial.printf("RAIN WET=%d. SAVED wet=%d dry=%d. Enable auto in app if wanted.\n",
+                  sample, rainWetAdc, rainDryAdc);
+  }
+}
+
 void readExtraSensors(bool force = false) {
   obstacleInput.update(
       digitalRead(OBSTACLE_PIN) ==
@@ -463,8 +525,7 @@ void readExtraSensors(bool force = false) {
   );
 
   if (rainInput.update(
-          digitalRead(RAIN_PIN) ==
-              (RAIN_ACTIVE_LOW ? LOW : HIGH),
+          readRain(),
           millis())) {
 
     recordEvent(
@@ -494,11 +555,15 @@ void readExtraSensors(bool force = false) {
 }
 
 
-bool unsafeDoorZone() {
+bool doorPathBlocked() {
   const bool obstacle = obstacleInput.value ||
       digitalRead(OBSTACLE_PIN) == (OBSTACLE_ACTIVE_LOW ? LOW : HIGH);
-  return home.door && (obstacle || distanceCm < 2.0f || distanceCm > 400.0f ||
-      doorCloseBlocked(true, false, distanceCm, DOOR_CLEARANCE_CM));
+  return obstacle || distanceCm < 2.0f || distanceCm > 400.0f ||
+      doorCloseBlocked(true, false, distanceCm, DOOR_CLEARANCE_CM);
+}
+
+bool unsafeDoorZone() {
+  return home.door && doorPathBlocked();
 }
 
 bool blockedClose() {
@@ -754,10 +819,32 @@ void recordEvent(const char* kind) {
 }
 
 
+constexpr uint32_t PIR_LIGHT_MAX_MS = 30000;
+
+void autoLightTick(bool motion) {
+  static StableInput lightMotion;
+  static uint32_t motionStartedAt = 0;
+  if (home.mode != HomeController::HOME) {
+    lightMotion.begin(false, millis());
+    return;
+  }
+
+  const uint32_t now = millis();
+  if (lightMotion.update(motion, now)) {
+    if (motion) motionStartedAt = now;
+    home.light = motion;
+    home.lightReason = motion ? "auto_motion" : "auto_clear";
+  } else if (lightMotion.value && home.light && strcmp(home.lightReason, "auto_motion") == 0 &&
+             now - motionStartedAt >= PIR_LIGHT_MAX_MS) {
+    home.light = false;
+    home.lightReason = "auto_clear";
+  }
+}
+
 void outputs() {
   digitalWrite(LIGHT_PIN, home.light ? HIGH : LOW);
 
-  // HOME uses a steady buzzer; AWAY pulses the buzzer during an incident.
+  // Drive the alarm LED and active buzzer from the same HOME/AWAY pattern.
   bool alarmOutput =
       alarmSignal(
           home.alarm,
@@ -765,36 +852,10 @@ void outputs() {
           millis()
       );
 
-  digitalWrite(ALARM_PIN, alarmOutput ? HIGH : LOW);
+  digitalWrite(ALARM_PIN, alarmOutput ? LOW : HIGH);
+  digitalWrite(BUZZER_PIN, alarmOutput ? HIGH : LOW);
 
-  if (buzzerReady && lastBuzzer != (int)alarmOutput) {
-    if (BUZZER_PASSIVE) {
-      ledcWrite(BUZZER_PIN, alarmOutput ? 128 : 0);
-    }
-    else {
-      digitalWrite(BUZZER_PIN, alarmOutput ? HIGH : LOW);
-    }
 
-    lastBuzzer = alarmOutput;
-  }
-
-  int position =
-      home.door ? SERVO_OPEN_ANGLE : SERVO_CLOSED_ANGLE;
-
-  if (position != lastServo) {
-    servo.write(position);
-    lastServo = position;
-  }
-
-  int clothesPosition =
-      clothesline.retracted ?
-      CLOTHES_RETRACTED_ANGLE :
-      CLOTHES_EXTENDED_ANGLE;
-
-  if (clothesPosition != lastClothesServo) {
-    clothesServo.write(clothesPosition);
-    lastClothesServo = clothesPosition;
-  }
 }
 
 
@@ -814,6 +875,8 @@ Servo windowServo;
 bool windowOpen = false;
 bool fanOn = false;
 int smokePpm = -1;
+int smokeAdcMv = -1;
+bool smokePreheated = false;
 SmokeVentController smoke;
 
 int lastWindowServo = -1;
@@ -850,16 +913,58 @@ void recordVentEvent(const char* kind) {
 }
 
 void ventOutputs() {
-  const int windowPos = windowOpen ? WINDOW_OPEN_ANGLE : WINDOW_CLOSED_ANGLE;
-  if (windowPos != lastWindowServo) {
-    windowServo.write(windowPos);
-    lastWindowServo = windowPos;
-  }
-
   const int fanOut = fanOn ? 1 : 0;
   if (fanOut != lastFanOut) {
     digitalWrite(FAN_PIN, (fanOn == FAN_ACTIVE_HIGH) ? HIGH : LOW);
     lastFanOut = fanOut;
+  }
+}
+
+void serviceServos() {
+  static Servo* activeServo = nullptr;
+  static uint32_t availableAt = SERVO_STARTUP_MS;
+  const uint32_t now = millis();
+
+  // Reopen immediately if a queued or in-progress door close becomes unsafe.
+  if (activeServo == &servo && lastServo == SERVO_CLOSED_ANGLE && doorPathBlocked()) {
+    home.door = true;
+    servo.write(SERVO_OPEN_ANGLE);
+    lastServo = SERVO_OPEN_ANGLE;
+    availableAt = now + SERVO_MOVE_MS;
+    recordEvent("servo_blocked");
+    return;
+  }
+
+  if (static_cast<int32_t>(now - availableAt) < 0) return;
+  if (activeServo) {
+    activeServo->detach();
+    activeServo = nullptr;
+    availableAt = now + SERVO_GAP_MS;
+    return;
+  }
+
+  const int doorAngle = home.door ? SERVO_OPEN_ANGLE : SERVO_CLOSED_ANGLE;
+  const int windowAngle = windowOpen ? WINDOW_OPEN_ANGLE : WINDOW_CLOSED_ANGLE;
+  const int rackAngle = clothesline.retracted ? CLOTHES_RETRACTED_ANGLE : CLOTHES_EXTENDED_ANGLE;
+  const auto start = [&](Servo& motor, int pin, int angle, int& lastAngle) {
+    motor.attach(pin, 1000, 2000);
+    if (!motor.attached()) {
+      Serial.printf("Servo IO%d: PWM attach failed\n", pin);
+      availableAt = now + SERVO_MOVE_MS;
+      return;
+    }
+    motor.write(angle);
+    lastAngle = angle;
+    activeServo = &motor;
+    availableAt = now + SERVO_MOVE_MS;
+  };
+
+  if (doorAngle != lastServo && (home.door || !doorPathBlocked())) {
+    start(servo, SERVO_PIN, doorAngle, lastServo);
+  } else if (windowAngle != lastWindowServo) {
+    start(windowServo, WINDOW_SERVO_PIN, windowAngle, lastWindowServo);
+  } else if (rackAngle != lastClothesServo) {
+    start(clothesServo, CLOTHES_SERVO_PIN, rackAngle, lastClothesServo);
   }
 }
 
@@ -872,20 +977,32 @@ void setWindowOpen(bool value) {
 void setFanOn(bool value) {
   if (fanOn == value) return;
   fanOn = value;
+  ventOutputs();
   recordVentEvent(value ? "fan_on" : "fan_off");
 }
 
-// Doc MQ-2 khong chan: moi MQ2_SAMPLE_MS, trung binh 16 mau.
-int readSmokePpm(uint32_t now) {
-  if (now < MQ2_PREHEAT_MS) return -1;
+void printSmokeStatus() {
+  Serial.printf("MQ2 ADC=%d mV, estimated=%d ppm, warmed=%d, alarm=%d, threshold=%d ppm\n",
+                smokeAdcMv, smokePpm, smokePreheated, smoke.alert, smoke.thresholdPpm);
+}
 
+int readSmokePpm() {
+  // GPIO34 (rain) uses the same ADC. Discard the first conversion after switching.
+  analogReadMilliVolts(MQ2_PIN);
   uint32_t sum = 0;
-  for (int i = 0; i < 16; i++) sum += analogReadMilliVolts(MQ2_PIN);
-  const float mv = sum / 16.0f;
+  uint32_t lowest = UINT32_MAX, highest = 0;
+  for (int i = 0; i < 16; i++) {
+    const uint32_t mv = analogReadMilliVolts(MQ2_PIN);
+    sum += mv;
+    lowest = min(lowest, mv);
+    highest = max(highest, mv);
+  }
+  const float mv = (sum - lowest - highest) / 14.0f;
+  smokeAdcMv = static_cast<int>(mv);
 
   if (mv <= 0.0f || mv >= 3300.0f) return -2;  // mau loi
 
-  const float vout = mv * 1.5f / 1000.0f;  // cau phan ap 10k/20k
+  const float vout = mv * 1.6f / 1000.0f;  // 12k AO-to-ADC, 20k ADC-to-GND.
   if (vout >= MQ2_VCC) return -2;
 
   const float rs = MQ2_RL_KOHM * (MQ2_VCC - vout) / vout;
@@ -900,26 +1017,24 @@ void smokeVentTick() {
   if (now - lastSmokeSample < MQ2_SAMPLE_MS) return;
   lastSmokeSample = now;
 
-  const bool preheatDone = now >= MQ2_PREHEAT_MS;
-  const int reading = readSmokePpm(now);
+  if (!smokePreheated && now >= MQ2_PREHEAT_MS) smokePreheated = true;
+  const int reading = smokePreheated ? readSmokePpm() : -1;
 
   if (reading >= 0) {
     smokePpm = reading;
     lastSmokeValid = now;
-  } else if (!preheatDone || now - lastSmokeValid > 2000) {
+  } else if (now - lastSmokeValid > 2000) {
     smokePpm = -1;
   }
 
-  smoke.update(smokePpm, preheatDone, now);
+  smoke.update(reading, smokePreheated, now);
 
   if (smoke.justDetected) {
     recordVentEvent("smoke_detected");
     if (smoke.autoEnabled) {
-      windowOpen = true;
-      fanOn = true;
       recordVentEvent("smoke_auto_vent");
-      if (lastWindowServo != WINDOW_OPEN_ANGLE) recordVentEvent("window_opened");
-      if (lastFanOut != 1) recordVentEvent("fan_on");
+      setWindowOpen(true);
+      setFanOn(true);
     }
   }
 
@@ -1025,18 +1140,17 @@ void handleSensor() {
   liveRules+=","+q+"door_auto_close_remaining"+q+":"+(home.door && doorClearTiming && !home.protecting() ? String(closeRemaining):String("null"));
 
   String extra =
-      ",\"hardware_profile\":\"dht11-leds\",\"has_buzzer\":" +
-      String(buzzerReady ? 1 : 0) +
+      ",\"hardware_profile\":\"long-bosung\",\"has_buzzer\":1"
       ",\"auth_required\":" +
       String(DEVICE_KEY[0] ? 1 : 0) +
       ",\"has_clothesline\":1,\"clothes_retracted\":" +
       String(clothesline.retracted ? 1 : 0) +
       ",\"rain_retract_enabled\":" +
-      String(clothesline.autoRain ? 1 : 0) +
+      String(rainCalibrated() && clothesline.autoRain ? 1 : 0) +
       ",\"obstacle\":" +
       String(obstacleInput.value ? 1 : 0) +
       ",\"raining\":" +
-      String(rainInput.value ? 1 : 0) +
+      (rainCalibrated() ? String(rainInput.value ? 1 : 0) : String("null")) +
       ",\"distance_cm\":" +
       (distanceCm >= 0 ?
           String(distanceCm, 1) :
@@ -1067,7 +1181,7 @@ void handleSensor() {
       ",\"hold_seconds\":" + String(home.holdSeconds) +
       ",\"warmup\":" + String(warmupRemaining()) +
       ",\"light_reason\":\"" + home.lightReason + "\"" +
-      extra + liveRules + ventJson() + "}";
+      extra + liveRules + ventJson() + longSensors.telemetry(rainRaw) + "}";
 
   server.send(200, "application/json", json);
 }
@@ -1141,7 +1255,7 @@ CloudStateSnapshot buildCloudStateSnapshot() {
   snap.fan = fanOn;
   snap.clothesRetracted = clothesline.retracted;
   snap.raining = rainInput.value;
-  snap.rainRetractEnabled = clothesline.autoRain;
+  snap.rainRetractEnabled = rainCalibrated() && clothesline.autoRain;
   snap.doorBlocked = home.door
       ? unsafeDoorZone()
       : (obstacleInput.value || ultrasonicObjectDetected(distanceCm));
@@ -1191,7 +1305,7 @@ const char* executeCloudCommand(const CloudCommand& cmd) {
     readExtraSensors(true);
     const bool raining =
         rainInput.value ||
-        digitalRead(RAIN_PIN) == (RAIN_ACTIVE_LOW ? LOW : HIGH);
+        readRain();
     if (!clothesline.setRetracted(cmd.on, raining)) {
       return "rejected";
     }
@@ -1242,30 +1356,34 @@ bool processCloudCommands() {
 }
 #endif
 
-
 void setup() {
   // Quat TAT ngay dau setup().
+  gpio_set_level(static_cast<gpio_num_t>(FAN_PIN), FAN_ACTIVE_HIGH ? LOW : HIGH);
   pinMode(FAN_PIN, OUTPUT);
   digitalWrite(FAN_PIN, FAN_ACTIVE_HIGH ? LOW : HIGH);
 
   Serial.begin(115200);
 
   pinMode(PIR_PIN, INPUT_PULLDOWN);
+  gpio_set_level(static_cast<gpio_num_t>(LIGHT_PIN), LOW);
   pinMode(LIGHT_PIN, OUTPUT);
+  gpio_set_level(static_cast<gpio_num_t>(ALARM_PIN), HIGH);
   pinMode(ALARM_PIN, OUTPUT);
-
+  gpio_set_level(static_cast<gpio_num_t>(BUZZER_PIN), LOW);
   pinMode(BUZZER_PIN, OUTPUT);
   digitalWrite(BUZZER_PIN, LOW);
 
+
   pinMode(OBSTACLE_PIN, INPUT_PULLUP);
-  pinMode(RAIN_PIN, INPUT_PULLUP);
+  pinMode(RAIN_PIN, INPUT);
+  analogReadResolution(12);
 
   pinMode(TRIG_PIN, OUTPUT);
   pinMode(ECHO_PIN, INPUT);
 
   digitalWrite(TRIG_PIN, LOW);
   digitalWrite(LIGHT_PIN, LOW);
-  digitalWrite(ALARM_PIN, LOW);
+  digitalWrite(ALARM_PIN, HIGH);
 
   obstacleInput.begin(
       digitalRead(OBSTACLE_PIN) ==
@@ -1274,39 +1392,25 @@ void setup() {
   );
 
   rainInput.begin(
-      digitalRead(RAIN_PIN) ==
-          (RAIN_ACTIVE_LOW ? LOW : HIGH),
+      readRain(),
       millis()
   );
 
   servo.setPeriodHertz(50);
-  servo.attach(SERVO_PIN, 500, 2400);
 
   clothesServo.setPeriodHertz(50);
-  clothesServo.attach(CLOTHES_SERVO_PIN, 500, 2400);
-
-  buzzerReady =
-      BUZZER_PASSIVE ?
-      ledcAttachChannel(
-          BUZZER_PIN,
-          BUZZER_FREQUENCY,
-          8,
-          BUZZER_PWM_CHANNEL
-      ) :
-      true;
-
-  if (!buzzerReady) {
-    Serial.println(
-        "[Buzzer] PWM init failed; check LEDC channel allocation."
-    );
-  }
 
   outputs();
 
   settings.begin("smarthome", false);
+  const uint32_t rainAdc = settings.getUInt("rainAdcV1", 0);
+  rainWetAdc = (rainAdc >> 12) & 0xFFF;
+  rainDryAdc = rainAdc & 0xFFF;
+  rainInput.begin(readRain(), millis());
+  Serial.println("Rain calibration: RAIN DRY, RAIN WET, RAIN STATUS (115200 New Line).");
 
   clothesline.autoRain =
-      settings.getBool("clothesAuto", true);
+      settings.getBool("clothesAuto", false);
 
   if (settings.getBytesLength("journal3") == sizeof(journal)) {
     settings.getBytes("journal3", &journal, sizeof(journal));
@@ -1352,6 +1456,7 @@ void setup() {
   );
 
   dht.begin();
+  longSensors.begin();
 
   savedSsid = settings.getString("wifi_ssid", "");
   savedPass = settings.getString("wifi_pass", "");
@@ -1466,8 +1571,7 @@ void setup() {
 
     bool raining =
         rainInput.value ||
-        digitalRead(RAIN_PIN) ==
-            (RAIN_ACTIVE_LOW ? LOW : HIGH);
+        readRain();
 
     if (!clothesline.setRetracted(value == "1", raining)) {
       server.send(
@@ -1500,6 +1604,10 @@ void setup() {
       return;
     }
 
+    if (value == "1" && !rainCalibrated()) {
+      server.send(409, "text/plain", "Rain sensor needs calibration");
+      return;
+    }
     clothesline.autoRain = value == "1";
 
     settings.putBool("clothesAuto", clothesline.autoRain);
@@ -1508,8 +1616,7 @@ void setup() {
 
     if (clothesline.tick(
             rainInput.value ||
-            digitalRead(RAIN_PIN) ==
-                (RAIN_ACTIVE_LOW ? LOW : HIGH))) {
+            readRain())) {
 
       recordEvent("clothes_rain_retract");
     }
@@ -1617,7 +1724,6 @@ void setup() {
   // MQ-2 / cua so / quat.
   analogSetPinAttenuation(MQ2_PIN, ADC_11db);
   windowServo.setPeriodHertz(50);
-  windowServo.attach(WINDOW_SERVO_PIN, 500, 2400);
   smoke.autoEnabled = settings.getBool("smkAuto", true);
   smoke.thresholdPpm = constrain(
       settings.getInt("smkThr", SMOKE_DEFAULT_PPM),
@@ -1629,19 +1735,6 @@ void setup() {
   server.on("/smoke/config", HTTP_POST, handleSmokeConfig);
 
   server.begin();
-
-  Serial.println(
-      "DHT22 GPIO4, PIR GPIO32, FC51 GPIO27, "
-      "SRF05 GPIO16/17, rain GPIO33, "
-      "door servo GPIO18, clothesline servo GPIO19, "
-      "buzzer GPIO14, green LED25, yellow LED26."
-  );
-
-  Serial.println(
-      BUZZER_PASSIVE ?
-      "Buzzer: passive, PWM 2000 Hz on GPIO14." :
-      "Buzzer: active, HIGH/LOW on GPIO14."
-  );
 
   Serial.println(
       "PIR settling for 60s. Default: IP-only LAN, no device key."
@@ -1695,6 +1788,7 @@ void loop() {
     ESP.restart();
   }
 
+  serviceSerialCommands();
   readExtraSensors();
 
   if (clothesline.tick(rainInput.value)) {
@@ -1726,15 +1820,22 @@ void loop() {
     pirReady = true;
   }
 
-  home.tick(millis(), pirReady && digitalRead(PIR_PIN) == HIGH, unsafeDoorZone());
+  const bool motion = pirReady && digitalRead(PIR_PIN) == HIGH;
+  home.tick(millis(), motion, unsafeDoorZone());
 
   // Dong cua sau 5 giay khong phat hien vat can.
   autoCloseDoor();
 
   smokeVentTick();
+  longSensors.tick(temperature, humidity, lastGoodDht, rainInput.value, smoke.alert);
+  autoLightTick(motion);
+  if (longSensors.takeAllowedCard() && !home.door && home.manual("door", true, millis())) {
+    recordEvent("rfid_door_open");
+  }
 
   outputs();
   ventOutputs();
+  serviceServos();
 
 #if ENABLE_FIREBASE_CLOUD
   if (firebaseCloudRunning()) {

@@ -435,7 +435,8 @@ class SmartHomeViewModel internal constructor(
         val events = mergeDeviceEvents(s.deviceEvents, fresh)
         val mergedAutoVentIds = fresh.filter { event ->
             event.kind == "smoke_auto_vent" &&
-                fresh.any { prev -> prev.kind == "smoke_detected" && prev.boot == event.boot && prev.seq + 1 == event.seq }
+                events.any { prev -> prev.kind == "smoke_detected" && prev.stream == event.stream &&
+                    prev.boot == event.boot && prev.seq + 1 == event.seq }
         }.map { it.id }.toSet()
         val eventAlerts = fresh.mapNotNull { event ->
             if (event.id in mergedAutoVentIds) return@mapNotNull null

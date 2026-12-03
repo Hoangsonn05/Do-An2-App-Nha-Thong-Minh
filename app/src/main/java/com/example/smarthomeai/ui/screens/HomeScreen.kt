@@ -207,7 +207,16 @@ fun HomeScreen(state: SmartHomeState, onSetDevice: (DeviceType, Boolean) -> Unit
                         Reading("Độ sáng", lux, Modifier.weight(1f))
                         Reading("Tiếp điểm cửa", door, Modifier.weight(1f))
                     }
-                    Text("Mưa ADC: ${longSensors.rainRaw ?: "—"} · RFID: ${sensorReady(longSensors.rfidReady)} · LCD: ${sensorReady(longSensors.lcdReady)}")
+                    val reader = when {
+                        !state.esp32Online && cloudFallbackSnapshot == null -> "Chưa có dữ liệu trực tiếp"
+                        longSensors.rfidReady == true -> "Đầu đọc sẵn sàng"
+                        longSensors.rfidReady == false -> "Mất kết nối đầu đọc"
+                        else -> "—"
+                    }
+                    val scans = longSensors.rfidScans?.takeIf { state.esp32Online }
+                    val scanText = scans?.let { " · Lượt đọc từ khi khởi động: $it" }.orEmpty()
+                    Text("Mưa ADC: ${longSensors.rainRaw ?: "—"} · LCD: ${sensorReady(longSensors.lcdReady)}")
+                    Text("RFID: $reader$scanText")
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                     Reading("Nhiệt độ", tempText, Modifier.weight(1f))

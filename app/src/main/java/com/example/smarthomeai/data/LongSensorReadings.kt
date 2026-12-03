@@ -7,7 +7,8 @@ data class LongSensorReadings(
     val reedClosed: Boolean? = null,
     val rainRaw: Int? = null,
     val rfidReady: Boolean? = null,
-    val lcdReady: Boolean? = null
+    val lcdReady: Boolean? = null,
+    val rfidScans: Long? = null
 ) {
     fun gatewayValues(): Map<String, Any> = buildMap {
         lightLux?.let { put("lightLux", it) }
@@ -26,7 +27,8 @@ data class LongSensorReadings(
             }
             return validated(
                 json.optDouble("light_lux"), flag("reed_closed"), json.optInt("rain_raw", -1),
-                flag("rfid_ready"), flag("lcd_ready")
+                flag("rfid_ready"), flag("lcd_ready"),
+                json.optLong("rfid_scans", -1L).takeIf { it in 0L..0xFFFFFFFFL }
             )
         }
 
@@ -41,11 +43,11 @@ data class LongSensorReadings(
         }
 
         private fun validated(
-            lux: Double?, reed: Boolean?, rain: Int?, rfid: Boolean?, lcd: Boolean?
+            lux: Double?, reed: Boolean?, rain: Int?, rfid: Boolean?, lcd: Boolean?, scans: Long? = null
         ): LongSensorReadings? {
             val result = LongSensorReadings(
                 lux?.takeIf { it.isFinite() && it in 0.0..60000.0 }, reed,
-                rain?.takeIf { it in 0..4095 }, rfid, lcd
+                rain?.takeIf { it in 0..4095 }, rfid, lcd, scans
             )
             return result.takeIf { it != LongSensorReadings() }
         }

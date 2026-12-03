@@ -77,6 +77,7 @@ fun SmokeVentilationCard(
         canControl && (h?.smokeAlert == true || (h?.smokePpm != null && h.smokePpm >= state.smokeLimit))
     }
     val safetyLocked = hazard && state.effectiveSmokeAuto
+    val smokeLimit = if (state.esp32Online && h?.smokeAlert != null) h.smokeThresholdPpm else state.smokeLimit
     var showConfig by rememberSaveable { mutableStateOf(false) }
 
     WhiteCard(modifier.fillMaxWidth().testTag("smoke-ventilation-card")) {
@@ -111,7 +112,7 @@ fun SmokeVentilationCard(
                     )
                 } else {
                     val ppmText = h?.smokePpm?.let { "$it ppm" }
-                        ?: if (!connected) "Mất kết nối" else "Đang làm nóng cảm biến"
+                        ?: if (!connected) "Mất kết nối" else "Chưa có số đo MQ-2"
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -151,7 +152,7 @@ fun SmokeVentilationCard(
                 modifier = Modifier.padding(top = 10.dp)
             )
             Text(
-                text = "Sơ đồ chân khuyến nghị: MQ-2 GPIO34, Cửa sổ GPIO21, Quạt GPIO22.",
+                text = "PCB Long_BoSung: MQ-2 GPIO35, cửa sổ GPIO19, quạt GPIO23.",
                 style = MaterialTheme.typography.bodySmall,
                 color = TextGray,
                 modifier = Modifier.padding(top = 4.dp)
@@ -182,7 +183,8 @@ fun SmokeVentilationCard(
                             modifier = Modifier.padding(top = 2.dp).size(20.dp)
                         )
                         Text(
-                            text = "Cảnh báo khói vượt ngưỡng (${state.smokeLimit} ppm)! Hệ thống tự động mở cửa sổ và bật quạt.",
+                            text = "Cảnh báo khói vượt ngưỡng ($smokeLimit ppm)!" +
+                                if (safetyLocked) " Hệ thống tự động mở cửa sổ và bật quạt." else "",
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.Medium,
                             color = RedAlert,
@@ -236,7 +238,7 @@ fun SmokeVentilationCard(
             if (h?.hasFan == true) {
                 HorizontalDivider(Modifier.padding(vertical = 10.dp), color = Outline)
                 Text(
-                    text = "Quạt thông gió: ${
+                    text = "Quạt thông gió (ESP32 báo): ${
                         when (h.fanOn) {
                             true -> "Đang bật"
                             false -> "Đang tắt"

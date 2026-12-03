@@ -9,6 +9,15 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class LongSensorReadingsTest {
+    @Test fun onlyTheLanReportIncludesSuccessfulCardReads() {
+        val ready = LongSensorReadings.fromFirmware(JSONObject("""{"rfid_ready":1,"rfid_scans":0}"""))!!
+        assertEquals(0L, ready.rfidScans)
+        val scanned = LongSensorReadings.fromFirmware(JSONObject("""{"rfid_ready":1,"rfid_scans":3}"""))!!
+        assertEquals(3L, scanned.rfidScans)
+        assertFalse(scanned.gatewayValues().containsKey("rfidScans"))
+        assertNull(LongSensorReadings.fromFirmware(JSONObject("""{"rfid_ready":1,"rfid_scans":-1}"""))!!.rfidScans)
+    }
+
     @Test fun firmwareReadingsSurviveGatewayRoundTrip() {
         val hardware = HardwareStatus.parse(JSONObject(
             """{"hardware_profile":"long-bosung","light_lux":22.5,"reed_closed":0,

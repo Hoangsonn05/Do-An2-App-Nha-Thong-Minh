@@ -49,48 +49,29 @@ class SmokeVentilationCoordinator {
         val limit = state.smokeLimit.coerceIn(MIN_SMOKE_LIMIT_PPM, MAX_SMOKE_LIMIT_PPM)
         val ppm = incomingHardware?.smokePpm?.takeIf { it in 0..MAX_SMOKE_PPM }
         val rearmThreshold = (limit - SMOKE_HYSTERESIS_PPM).coerceAtLeast(0)
-        val flagHazard = incomingHardware?.smokeAlert == true
+        val firmwareAlert = incomingHardware?.smokeAlert
 
-        if (!flagHazard && ppm != null && ppm < rearmThreshold) {
+        if (firmwareAlert == false || (firmwareAlert == null && ppm != null && ppm < rearmThreshold)) {
             eventAlertedInCurrentEpisode = false
             flagAlertedInCurrentEpisode = false
             sensorAlertEmittedInCurrentEpisode = false
             hasAutoDispatched = false
             lastAutoDispatchMs = 0L
-        } else if (!flagHazard && ppm == null && incomingHardware?.smokeAlert == false) {
-            flagAlertedInCurrentEpisode = false
-            if (!safetyGate.isActive) {
-                eventAlertedInCurrentEpisode = false
-                sensorAlertEmittedInCurrentEpisode = false
-                hasAutoDispatched = false
-                lastAutoDispatchMs = 0L
-            }
         }
 
-        val gateAlert = safetyGate.evaluate(
-            enabled = state.smokeAlertsEnabled,
-            smokePpm = ppm,
-            limitPpm = limit
-        )
-
-        val hazard = (ppm != null && ppm >= limit) || flagHazard
+        val hazard = incomingHardware?.hasSmokeHazard(limit) == true
         val effectiveAuto = incomingHardware?.smokeAutoEnabled ?: state.effectiveSmokeAuto
         val hasVentHardware = incomingHardware?.hasWindow == true || incomingHardware?.hasFan == true
 
-        val rawTriggered = when {
-            !state.smokeAlertsEnabled -> false
-            gateAlert != null -> {
-                flagAlertedInCurrentEpisode = true
-                true
-            }
-            flagHazard && !flagAlertedInCurrentEpisode && !safetyGate.isActive -> {
-                flagAlertedInCurrentEpisode = true
-                true
-            }
-            else -> false
+        val triggered = if (firmwareAlert == null) {
+            safetyGate.evaluate(state.smokeAlertsEnabled, ppm, limit) != null
+        } else {
+            safetyGate.reset()
+            state.smokeAlertsEnabled && firmwareAlert && !flagAlertedInCurrentEpisode
         }
+        if (triggered) flagAlertedInCurrentEpisode = true
 
-        val alertTitle = if (rawTriggered && !eventAlertedInCurrentEpisode) {
+        val alertTitle = if (triggered && !eventAlertedInCurrentEpisode) {
             val ppmText = ppm?.let { " · $it ppm" } ?: ""
             val autoSuffix = if (effectiveAuto && hasVentHardware) " · Tự động mở cửa sổ & bật quạt" else ""
             "Cảnh báo khói vượt ngưỡng$ppmText$autoSuffix"
@@ -140,7 +121,7 @@ class SmokeVentilationCoordinator {
             return ManualVentilationDecision.Rejected(MISSING_WINDOW_MESSAGE)
         }
         val limit = state.smokeLimit.coerceIn(MIN_SMOKE_LIMIT_PPM, MAX_SMOKE_LIMIT_PPM)
-        val hazard = hw.smokeAlert == true || (hw.smokePpm != null && hw.smokePpm >= limit)
+        val hazard = hw.hasSmokeHazard(limit)
         val safetyLocked = hazard && (hw.smokeAutoEnabled ?: state.smokeAutoVentilation)
         if (!targetOpen && safetyLocked) {
             return ManualVentilationDecision.Rejected(SAFETY_LOCK_MESSAGE)
@@ -157,7 +138,7 @@ class SmokeVentilationCoordinator {
             return ManualVentilationDecision.Rejected(MISSING_FAN_MESSAGE)
         }
         val limit = state.smokeLimit.coerceIn(MIN_SMOKE_LIMIT_PPM, MAX_SMOKE_LIMIT_PPM)
-        val hazard = hw.smokeAlert == true || (hw.smokePpm != null && hw.smokePpm >= limit)
+        val hazard = hw.hasSmokeHazard(limit)
         val safetyLocked = hazard && (hw.smokeAutoEnabled ?: state.smokeAutoVentilation)
         if (!targetOn && safetyLocked) {
             return ManualVentilationDecision.Rejected(SAFETY_LOCK_MESSAGE)

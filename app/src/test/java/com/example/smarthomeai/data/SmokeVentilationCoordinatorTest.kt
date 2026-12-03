@@ -76,6 +76,34 @@ class SmokeVentilationCoordinatorTest {
     }
 
     @Test
+    fun unconfirmedFirmwareReadingDoesNotAlertOrBlockManualFanControl() {
+        val coordinator = SmokeVentilationCoordinator()
+        val hardware = makeHardware(smokePpm = 450, smokeAlert = false)
+        val state = makeState(hardware = hardware)
+
+        val plan = coordinator.onSensorUpdated(state, hardware, elapsedMs = 1_000L)
+
+        assertNull(plan.alertTitle)
+        assertFalse(plan.hasCommands)
+        assertFalse(state.ventilationSafetyLocked)
+        assertEquals(ManualVentilationDecision.Allowed, coordinator.evaluateFanCommand(state, targetOn = false))
+    }
+
+    @Test
+    fun confirmedFirmwareAlarmRearmsOnlyWhenFirmwareClearsIt() {
+        val coordinator = SmokeVentilationCoordinator()
+        val high = makeHardware(smokePpm = 450, smokeAlert = true)
+        val low = high.copy(smokePpm = 100)
+        val cleared = low.copy(smokeAlert = false)
+
+        assertNotNull(coordinator.onSensorUpdated(makeState(hardware = high), high, 1_000L).alertTitle)
+        assertNull(coordinator.onSensorUpdated(makeState(hardware = low), low, 2_000L).alertTitle)
+        assertNull(coordinator.onSensorUpdated(makeState(hardware = high), high, 3_000L).alertTitle)
+        assertNull(coordinator.onSensorUpdated(makeState(hardware = cleared), cleared, 4_000L).alertTitle)
+        assertNotNull(coordinator.onSensorUpdated(makeState(hardware = high), high, 5_000L).alertTitle)
+    }
+
+    @Test
     fun reaches320PpmWhenFirmwareAlreadyOpenedWindowAndFanAlertsOnceWithoutRedundantCommands() {
         val coordinator = SmokeVentilationCoordinator()
         val hw = makeHardware(smokePpm = 320, smokeAlert = true, windowOpen = true, fanOn = true)

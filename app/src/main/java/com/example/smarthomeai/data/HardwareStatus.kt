@@ -28,6 +28,7 @@ data class HardwareStatus(
     val instantModes get() = securityProfile=="instant-20s"
     val nearObject: Boolean? get() = if(usesDoorRules) distanceCm?.let { it in 2f..proximityCm } else null
     val doorBlocked get() = obstacle == true || (usesDoorRules && distanceCm?.let { it in 2f..DOOR_CLEARANCE_CM } == true) || ((instantModes || securityProfile == "demo-two-modes") && distanceCm == null)
+    fun hasSmokeHazard(limit: Int): Boolean = smokeAlert ?: (smokePpm != null && smokePpm >= limit)
     companion object {
         const val PROXIMITY_CM=10f
         const val DOOR_CLEARANCE_CM=10f
@@ -84,7 +85,7 @@ val SmartHomeState.proximityAlert get() = hardware?.nearObject == true && hardwa
 val SmartHomeState.alarmActive get() = hardware?.alarmOutput ?: (alarm || proximityAlert)
 val SmartHomeState.effectiveSmokePpm: Int? get() = hardware?.smokePpm
 val SmartHomeState.effectiveSmokeAuto: Boolean get() = hardware?.smokeAutoEnabled ?: smokeAutoVentilation
-val SmartHomeState.smokeHazardActive: Boolean get() = esp32Online && (hardware?.smokeAlert == true || (hardware?.smokePpm != null && hardware.smokePpm >= smokeLimit))
+val SmartHomeState.smokeHazardActive: Boolean get() = esp32Online && hardware?.hasSmokeHazard(smokeLimit) == true
 val SmartHomeState.ventilationSafetyLocked: Boolean get() = smokeHazardActive && effectiveSmokeAuto
 
 fun alarmCommandFeedback(manualOn: Boolean, nearObject: Boolean, durationSeconds: Int = 60) = when {
